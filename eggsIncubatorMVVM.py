@@ -875,6 +875,7 @@ class MainSoftwareThread(threading.Thread):
 
         # HUMIDITY LOW ALARM: scatta se l'umidità scende sotto
         # (set point - set point * deviation%) e ci resta per più di time_minutes.
+        self.humidity_setpoint = None
         self.humidity_alarm_deviation_percent = 20.0  # es. 20% -> soglia = set point * 0.8
         self.humidity_alarm_time_minutes = 20         # minuti di permanenza sotto soglia prima dell'allarme
         self._humidity_below_threshold_since = None   # istante in cui l'umidità è scesa sotto soglia, None se sopra
@@ -1479,7 +1480,8 @@ class MainSoftwareThread(threading.Thread):
             else:
                 self.hhc.set_upper_limit(rounded_value)
                 self.save_parameter('HUMIDITY_HYSTERESIS_CONTROLLER_UPPER_LIMIT', rounded_value)
-            self.publish_humidity_setpoint()
+            # eco alla vista: allinea le due pagine, il gauge e lo stato ricordato
+            self.update_spinbox_value.emit(spinbox_name, rounded_value)
 
         elif spinbox_name == "minHysteresisValue_humidity_spinBox":
             if rounded_value >= self.hhc.get_upper_limit():
@@ -1492,7 +1494,8 @@ class MainSoftwareThread(threading.Thread):
             else:
                 self.hhc.set_lower_limit(rounded_value)
                 self.save_parameter('HUMIDITY_HYSTERESIS_CONTROLLER_LOWER_LIMIT', rounded_value)
-            self.publish_humidity_setpoint()
+            # eco alla vista: allinea le due pagine, il gauge e lo stato ricordato
+            self.update_spinbox_value.emit(spinbox_name, rounded_value)
 
         elif spinbox_name == "setPointHumidity_spinBox":
             self.apply_humidity_setpoint(rounded_value)
@@ -1583,47 +1586,24 @@ class MainSoftwareThread(threading.Thread):
 
     def get_humidity_setpoint(self):
         """
-        L'umidità è regolata da un controllore a isteresi, quindi non ha un
-        setpoint proprio: il valore di riferimento è il centro della banda
-        min/max. Ricavarlo invece di salvarlo a parte evita che i due valori
-        possano divergere.
+        Setpoint di riferimento (Δ SP e allarme umidità bassa), indipendente
+        dai limiti di isteresi. Se non è ancora noto, centro della banda.
         """
-        return round((self.hhc.get_upper_limit() + self.hhc.get_lower_limit()) / 2.0, 1)
+        if self.humidity_setpoint is None:
+            return round((self.hhc.get_upper_limit() + self.hhc.get_lower_limit()) / 2.0, 1)
+        return self.humidity_setpoint
 
     def publish_humidity_setpoint(self):
-        """Riallinea la vista dopo una modifica dei limiti di isteresi."""
+        """Invia il setpoint alla vista."""
         setpoint = self.get_humidity_setpoint()
         self.spinbox_values["setPointHumidity_spinBox"] = setpoint
         self.update_spinbox_value.emit("setPointHumidity_spinBox", setpoint)
 
     def apply_humidity_setpoint(self, setpoint):
-        """
-        Sposta la banda di isteresi mantenendone l'ampiezza, centrata sul nuovo
-        setpoint: dalla dashboard si regola l'umidità con un solo valore e la
-        pagina Water & Humidity resta allineata.
-        """
-        half_width = (self.hhc.get_upper_limit() - self.hhc.get_lower_limit()) / 2.0
-        half_width = min(max(half_width, 0.0), 50.0)   # banda sempre dentro 0–100 %
-        setpoint = round(min(max(setpoint, half_width), 100.0 - half_width), 1)
-        upper = round(setpoint + half_width, 1)
-        lower = round(setpoint - half_width, 1)
-
-        # Si sposta per primo il limite che si allontana dall'altro: impostandoli
-        # nell'ordine sbagliato la banda passa per un istante da collassata
-        # (upper == lower) e HysteresisController forza l'uscita a OFF.
-        if lower < self.hhc.get_lower_limit():
-            self.hhc.set_lower_limit(lower)
-            self.hhc.set_upper_limit(upper)
-        else:
-            self.hhc.set_upper_limit(upper)
-            self.hhc.set_lower_limit(lower)
-        self.save_parameter('HUMIDITY_HYSTERESIS_CONTROLLER_UPPER_LIMIT', upper)
-        self.save_parameter('HUMIDITY_HYSTERESIS_CONTROLLER_LOWER_LIMIT', lower)
-
-        self.spinbox_values["setPointHumidity_spinBox"] = setpoint
-        self.update_spinbox_value.emit("setPointHumidity_spinBox", setpoint)
-        self.update_spinbox_value.emit("maxHysteresisValue_humidity_spinBox", upper)
-        self.update_spinbox_value.emit("minHysteresisValue_humidity_spinBox", lower)
+        """Memorizza il setpoint senza modificare i limiti di isteresi."""
+        self.humidity_setpoint = round(min(max(setpoint, 0.0), 100.0), 1)
+        self.save_parameter('HUMIDITY_SETPOINT', self.humidity_setpoint)
+        self.publish_humidity_setpoint()
 
     def check_humidity_low_alarm(self, current_humidity):
         """
@@ -1669,8 +1649,8 @@ class MainSoftwareThread(threading.Thread):
         elif value_name == "minHysteresisValue_humidity_spinBox":
             self.hhc.set_lower_limit(rounded_value)
         elif value_name == "setPointHumidity_spinBox":
-            # Derivato dalla banda di isteresi, che i due valori qui sopra hanno
-            # già impostato: nulla da applicare al controllore.
+            # Valore di default della vista: quello vero viene caricato dal file
+            # dei parametri, quindi qui non si applica nulla.
             pass
         elif value_name == "humidityAlarmDeviationPercent_spinBox":
             self.humidity_alarm_deviation_percent = rounded_value
@@ -2405,9 +2385,13 @@ class MainSoftwareThread(threading.Thread):
             self.update_spinbox_value.emit("maxHysteresisValue_humidity_spinBox", hhc_upper_limit)
             self.update_spinbox_value.emit("minHysteresisValue_humidity_spinBox", hhc_lower_limit)
 
-        # HUMIDITY SETPOINT (dashboard): centro della banda di isteresi. Va emesso
-        # sempre, anche quando i limiti non erano ancora stati salvati e restano
-        # ai default, altrimenti la dashboard parte senza riferimento.
+        # HUMIDITY SETPOINT: parametro a sé. Al primo avvio parte dal centro
+        # della banda e viene salvato.
+        humidity_setpoint = self.load_parameter('HUMIDITY_SETPOINT')
+        if humidity_setpoint is None:
+            humidity_setpoint = self.get_humidity_setpoint()
+            self.save_parameter('HUMIDITY_SETPOINT', humidity_setpoint)
+        self.humidity_setpoint = humidity_setpoint
         self.publish_humidity_setpoint()
 
         # HUMIDITY LOW ALARM (scostamento % dal set point + minuti di persistenza)
@@ -3667,7 +3651,7 @@ class WebBridge:
             ("minHysteresisValue_temperature_spinBox",      37.5),
             ("maxHysteresisValue_humidity_spinBox",         45.0),
             ("minHysteresisValue_humidity_spinBox",         25.0),
-            ("setPointHumidity_spinBox",                    35.0),   # centro della banda qui sopra
+            ("setPointHumidity_spinBox",                    35.0),
             ("humidityAlarmDeviationPercent_spinBox",       20.0),
             ("humidityAlarmTimeMinutes_spinBox",            20.0),
             ("maxHysteresisValue_waterLevelControl_spinBox", 4.0),

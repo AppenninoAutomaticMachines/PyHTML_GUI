@@ -789,7 +789,7 @@
                e posizione dei testi): i due devono leggersi come una coppia. -->
           <svg id="humGaugeSvg" viewBox="0 0 180 150" style="width:100%;max-width:220px" class="gauge-svg">
             <!-- min/max labels -->
-            <text class="svg-muted" x="18" y="128" text-anchor="middle" font-size="9">0%</text>
+            <text class="svg-muted" x="18" y="128" text-anchor="middle" font-size="9">30%</text>
             <text class="svg-muted" x="162" y="128" text-anchor="middle" font-size="9">100%</text>
             <!-- background track -->
             <circle class="svg-track" cx="90" cy="90" r="62"
@@ -802,6 +802,15 @@
               fill="none" style="stroke:transparent" stroke-width="10" stroke-linecap="round"
               stroke-dasharray="0 387.6"
               transform="rotate(135, 90, 90)"/>
+            <!-- limiti di isteresi: tacche sottili ai lati di quella del setpoint -->
+            <g class="svg-max">
+              <line id="gaugeHumMaxTick" x1="90" y1="90" x2="90" y2="90"
+                stroke-width="1.2" stroke-linecap="round" opacity="0"><title></title></line>
+            </g>
+            <g class="svg-min">
+              <line id="gaugeHumMinTick" x1="90" y1="90" x2="90" y2="90"
+                stroke-width="1.2" stroke-linecap="round" opacity="0"><title></title></line>
+            </g>
             <!-- setpoint marker: stessa tacca radiale del gauge temperatura -->
             <line id="gaugeHumSpTick" class="svg-ref" x1="90" y1="90" x2="90" y2="90"
               stroke-width="2" stroke-linecap="round" opacity="0">
@@ -831,21 +840,42 @@
             </div>
           </div>
 
-          <!-- Setpoint umidità: è il centro della banda di isteresi min/max della
-               pagina Water & Humidity. Spostandolo la banda trasla mantenendo
-               la sua ampiezza, e i limiti là si aggiornano da soli.
-               Ultima riga della card, come il Set Point della temperatura: così
-               i due controlli restano allineati sulla stessa orizzontale. -->
-          <div class="sp-ctl at-bottom">
-            <span class="sp-lbl">Set Point</span>
-            <button type="button" class="sp-step"
-              onclick="bumpSpinbox('setPointHumidity_spinBox', -1, 1)">−</button>
-            <input type="number" step="0.5" class="form-control sp-inp"
-              data-sb="setPointHumidity_spinBox"
-              onchange="sendSpinbox('setPointHumidity_spinBox', this.value)">
-            <button type="button" class="sp-step"
-              onclick="bumpSpinbox('setPointHumidity_spinBox', 1, 1)">+</button>
-            <span class="sp-unit">%</span>
+          <!-- Set Point, Max e Min sono indipendenti. Max/Min sono gli stessi
+               parametri di Upper/Lower limit in Water & Humidity. -->
+          <div class="w-100 mt-auto pt-3">
+            <div class="sp-ctl">
+              <span class="sp-lbl">Set Point</span>
+              <button type="button" class="sp-step"
+                onclick="bumpSpinbox('setPointHumidity_spinBox', -1, 1)">−</button>
+              <input type="number" step="0.5" min="0" max="100" class="form-control sp-inp"
+                data-sb="setPointHumidity_spinBox"
+                onchange="sendSpinbox('setPointHumidity_spinBox', this.value)">
+              <button type="button" class="sp-step"
+                onclick="bumpSpinbox('setPointHumidity_spinBox', 1, 1)">+</button>
+              <span class="sp-unit">%</span>
+            </div>
+            <div class="sp-ctl">
+              <span class="sp-lbl">Max Value</span>
+              <button type="button" class="sp-step"
+                onclick="bumpSpinbox('maxHysteresisValue_humidity_spinBox', -1, 1)">−</button>
+              <input type="number" step="0.1" min="0" max="100" class="form-control sp-inp"
+                data-sb="maxHysteresisValue_humidity_spinBox"
+                onchange="sendSpinbox('maxHysteresisValue_humidity_spinBox', this.value)">
+              <button type="button" class="sp-step"
+                onclick="bumpSpinbox('maxHysteresisValue_humidity_spinBox', 1, 1)">+</button>
+              <span class="sp-unit">%</span>
+            </div>
+            <div class="sp-ctl">
+              <span class="sp-lbl">Min Value</span>
+              <button type="button" class="sp-step"
+                onclick="bumpSpinbox('minHysteresisValue_humidity_spinBox', -1, 1)">−</button>
+              <input type="number" step="0.1" min="0" max="100" class="form-control sp-inp"
+                data-sb="minHysteresisValue_humidity_spinBox"
+                onchange="sendSpinbox('minHysteresisValue_humidity_spinBox', this.value)">
+              <button type="button" class="sp-step"
+                onclick="bumpSpinbox('minHysteresisValue_humidity_spinBox', 1, 1)">+</button>
+              <span class="sp-unit">%</span>
+            </div>
           </div>
         </div>
       </div>
@@ -1236,8 +1266,6 @@
 
         <div class="gcard mb-3">
           <div class="gcard-title">Humidity Hysteresis</div>
-          <!-- Il setpoint è il centro della banda: modificandolo i due limiti qui
-               sotto traslano mantenendo l'ampiezza, e viceversa. -->
           <div class="sb-row">
             <span class="sb-lbl">Set Point (%)</span>
             <input type="number" step="0.5" class="form-control sb-inp"
@@ -2005,7 +2033,7 @@ const I18N_IT = {
   // Setting labels
   'Upper limit (°C)': 'Limite superiore (°C)', 'Lower limit (°C)': 'Limite inferiore (°C)',
   'Set Point (°C)': 'Setpoint (°C)', 'Set Point (%)': 'Setpoint (%)',
-  'Set Point': 'Setpoint', 'Max Level': 'Livello Max', 'Min Level': 'Livello Min',
+  'Set Point': 'Setpoint', 'Max Level': 'Livello Max', 'Max Value': 'Valore Max', 'Min Value': 'Valore Min', 'Min Level': 'Livello Min',
   'Fan Speed': 'Velocità Ventole', 'Speed': 'Velocità',
   'Upper limit (%)': 'Limite superiore (%)', 'Lower limit (%)': 'Limite inferiore (%)',
   'Upper limit (kg)': 'Limite superiore (kg)', 'Lower limit (kg)': 'Limite inferiore (kg)',
@@ -2558,11 +2586,19 @@ function updateTempGaugeSetpoint(sp) {
   if (title) title.textContent = 'Setpoint ' + sp.toFixed(1) + ' °C';
 }
 
+// Scala del gauge umidità, condivisa fra arco e tacche (setpoint, max, min).
+const HUM_GAUGE_MIN = 30, HUM_GAUGE_MAX = 100;
+
+// Posizione 0..1 di un valore sulla scala; fuori scala si ferma agli estremi.
+function humFrac(v) {
+  return Math.max(0, Math.min(1, (v - HUM_GAUGE_MIN) / (HUM_GAUGE_MAX - HUM_GAUGE_MIN)));
+}
+
 function updateHumGauge(hum) {
   const arc = document.getElementById('humGaugeArc');
   const lbl = document.getElementById('gaugeHumVal');
   if (!arc || !lbl) return;
-  const pct = hum !== null ? Math.max(0, Math.min(1, hum / 100)) : 0;
+  const pct = hum !== null ? humFrac(hum) : 0;
   const dash = pct * HUM_ARC;
   setAttr(arc, 'stroke-dasharray', `${dash.toFixed(1)} ${(HUM_CIRC - dash).toFixed(1)}`);
   // Arco di lunghezza zero: il linecap tondo lo disegnerebbe come un pallino
@@ -2621,16 +2657,33 @@ function updateHumGaugeSetpoint(sp) {
     return;
   }
 
-  const clamped = Math.max(0, Math.min(100, sp));
-  const rad = (135 + (clamped / 100) * 270) * Math.PI / 180;
+  const rad = (135 + humFrac(sp) * 270) * Math.PI / 180;
   const cx = 90, cy = 90, rIn = 54, rOut = 71;
 
   tick.setAttribute('x1', (cx + rIn  * Math.cos(rad)).toFixed(2));
   tick.setAttribute('y1', (cy + rIn  * Math.sin(rad)).toFixed(2));
   tick.setAttribute('x2', (cx + rOut * Math.cos(rad)).toFixed(2));
   tick.setAttribute('y2', (cy + rOut * Math.sin(rad)).toFixed(2));
-  tick.setAttribute('opacity', '0.95');
-  if (title) title.textContent = 'Setpoint ' + sp.toFixed(1) + ' % — centro della banda di isteresi';
+  // fuori scala → tacca smorzata
+  tick.setAttribute('opacity', (sp >= HUM_GAUGE_MIN && sp <= HUM_GAUGE_MAX) ? '0.95' : '0.35');
+  if (title) title.textContent = 'Setpoint ' + sp.toFixed(1) + ' %';
+}
+
+// Tacche dei limiti di isteresi: stessa geometria di quella del setpoint.
+function updateHumGaugeLimit(id, label, val) {
+  const tick = document.getElementById(id);
+  if (!tick) return;
+  if (!isFinite(val)) { tick.setAttribute('opacity', '0'); return; }
+
+  const rad = (135 + humFrac(val) * 270) * Math.PI / 180;
+  const cx = 90, cy = 90, rIn = 54, rOut = 71;
+
+  tick.setAttribute('x1', (cx + rIn  * Math.cos(rad)).toFixed(2));
+  tick.setAttribute('y1', (cy + rIn  * Math.sin(rad)).toFixed(2));
+  tick.setAttribute('x2', (cx + rOut * Math.cos(rad)).toFixed(2));
+  tick.setAttribute('y2', (cy + rOut * Math.sin(rad)).toFixed(2));
+  tick.setAttribute('opacity', (val >= HUM_GAUGE_MIN && val <= HUM_GAUGE_MAX) ? '0.95' : '0.35');
+  tick.querySelector('title').textContent = label + ' ' + val.toFixed(1) + ' %';
 }
 
 // ── Water tank ────────────────────────────────────────────────────────────
@@ -3001,6 +3054,10 @@ function applySpinbox(name, value) {
   } else if (name === 'setPointHumidity_spinBox') {
     _humSetpoint = isFinite(num) ? num : null;
     updateHumGaugeSetpoint(_humSetpoint);
+  } else if (name === 'maxHysteresisValue_humidity_spinBox') {
+    updateHumGaugeLimit('gaugeHumMaxTick', 'Max umidità', num);
+  } else if (name === 'minHysteresisValue_humidity_spinBox') {
+    updateHumGaugeLimit('gaugeHumMinTick', 'Min umidità', num);
   } else if (name === 'maxHysteresisValue_waterLevelControl_spinBox') {
     _waterMax = isFinite(num) ? num : null;
     updateWaterLimits();
