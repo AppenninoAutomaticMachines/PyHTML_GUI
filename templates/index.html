@@ -2067,7 +2067,7 @@ const I18N_IT = {
   '🌡 Temperature': '🌡 Temperatura', '🌍 External Temp': '🌍 Temp. Esterna',
   '💧 Humidity': '💧 Umidità', '🔥 Heater': '🔥 Riscaldatore', '💦 Humidifier': '💦 Umidificatore',
   '⚖ Water Weight': '⚖ Peso Acqua', '📐 PID Duty Cycle': '📐 Duty Cycle PID',
-  'Today': 'Oggi', 'All Days': 'Tutti i Giorni', 'Mean (All Days)': 'Media (Tutti i Giorni)',
+  'Today': 'Oggi', 'Show humidifier ON/OFF': 'Mostra ON/OFF umidificatore', 'All Days': 'Tutti i Giorni', 'Mean (All Days)': 'Media (Tutti i Giorni)',
   '↻ Reload': '↻ Ricarica', 'All': 'Tutti',
   '🔄 Force Eggs Turn Now': '🔄 Forza Rotazione Uova Ora', '↔ Lay Horizontal': '↔ Posiziona Orizzontale',
   // Stats table row labels (unique keys to avoid conflicts with other usages)
@@ -3405,6 +3405,10 @@ async function loadHistPlot() {
 
   statusEl.textContent = 'Loading…';
 
+  // Il flag dell'umidificatore ha senso solo sul dataset Humidity
+  const humBox = document.getElementById('histHumBox');
+  if (humBox) humBox.style.display = (histType === 'Humidity') ? '' : 'none';
+
   try {
     await ensurePlotly();   // qui il grafico serve davvero: ora Plotly va caricato
     const url  = `/api/csv_data?type=${encodeURIComponent(histType)}&mode=${encodeURIComponent(histMode)}`;
@@ -3453,13 +3457,23 @@ async function loadHistPlot() {
       };
     });
 
+    // Overlay ON/OFF dell'umidificatore (asse y2, scala 0/1 indipendente)
+    let humidifierTrace = null;
+    const wantHumidifier = histType === 'Humidity' &&
+      document.getElementById('histShowHumidifier')?.checked;
+    if (wantHumidifier) {
+      humidifierTrace = await fetchHumidifierTrace(palette);
+      if (humidifierTrace) traces.push(humidifierTrace);
+      else statusEl.textContent = 'No humidifier data for this period.';
+    }
+
     const tickFmt = (histMode === 'today') ? '%H:%M' : '%Y-%m-%d %H:%M';
 
     const layout = {
       // Come nel Live Chart: sinistro trascina, rotella zooma
       dragmode: 'pan',
       title: { text: data.title, font: { color: palette.text, size: 13 }, x: 0.02, xanchor: 'left' },
-      margin: { t: 44, r: 20, b: 90, l: 58 },
+      margin: { t: 44, r: humidifierTrace ? 56 : 20, b: 90, l: 58 },
       paper_bgcolor: palette.card,
       plot_bgcolor:  palette.surface,
       font: { color: palette.text, size: 11 },
@@ -3484,6 +3498,17 @@ async function loadHistPlot() {
       },
     };
 
+    if (humidifierTrace) {
+      layout.yaxis2 = {
+        overlaying: 'y', side: 'right',
+        range: [-0.05, 1.05],               // scala propria, indipendente dall'umidità
+        tickvals: [0, 1], ticktext: ['OFF', 'ON'],
+        showgrid: false, zeroline: false,
+        linecolor: palette.border,
+        tickfont: { color: humidifierTrace.line.color },
+      };
+    }
+
     Plotly.react(chartEl, traces, layout, {
       responsive: true, displayModeBar: true,
       scrollZoom: true,   // zoom con la rotella del mouse
@@ -3492,6 +3517,33 @@ async function loadHistPlot() {
     histInited = true;
   } catch (e) {
     statusEl.textContent = 'Error: ' + e.message;
+  }
+}
+
+// Scarica lo stato ON/OFF dell'umidificatore per lo stesso periodo del grafico
+// e lo restituisce come traccia a gradini sull'asse y2 (null se non ci sono dati).
+async function fetchHumidifierTrace(palette) {
+  try {
+    // In modalità "mean" l'umidità è una media dei sensori: lo stato ON/OFF
+    // non si media, quindi si mostra l'andamento di tutti i giorni.
+    const mode = (histMode === 'mean') ? 'all' : histMode;
+    const resp = await fetch(`/api/csv_data?type=Humidifier&mode=${encodeURIComponent(mode)}`);
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const s = (data.series || []).find(x => x.x && x.x.length > 0);
+    if (!s) return null;
+    return {
+      name: 'Humidifier (ON/OFF)',
+      type: 'scatter', mode: 'lines',
+      x: s.x, y: s.y,
+      yaxis: 'y2',
+      text: s.y.map(v => v === null || v === undefined ? null : (v >= 0.5 ? 'ON' : 'OFF')),
+      hovertemplate: '%{text}',
+      line: { color: palette.purple, width: 1.4, shape: 'hv' },   // gradini
+      connectgaps: false,
+    };
+  } catch (e) {
+    return null;   // l'overlay è accessorio: non deve rompere il grafico umidità
   }
 }
 
