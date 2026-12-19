@@ -802,7 +802,7 @@
               fill="none" style="stroke:transparent" stroke-width="10" stroke-linecap="round"
               stroke-dasharray="0 387.6"
               transform="rotate(135, 90, 90)"/>
-            <!-- limiti di isteresi: tacche sottili ai lati di quella del setpoint -->
+            <!-- limiti di isteresi (Max/Min): tacche sottili sull'arco -->
             <g class="svg-max">
               <line id="gaugeHumMaxTick" x1="90" y1="90" x2="90" y2="90"
                 stroke-width="1.2" stroke-linecap="round" opacity="0"><title></title></line>
@@ -811,22 +811,14 @@
               <line id="gaugeHumMinTick" x1="90" y1="90" x2="90" y2="90"
                 stroke-width="1.2" stroke-linecap="round" opacity="0"><title></title></line>
             </g>
-            <!-- setpoint marker: stessa tacca radiale del gauge temperatura -->
-            <line id="gaugeHumSpTick" class="svg-ref" x1="90" y1="90" x2="90" y2="90"
-              stroke-width="2" stroke-linecap="round" opacity="0">
-              <title id="gaugeHumSpTickTitle"></title>
-            </line>
             <!-- center text -->
             <text id="gaugeHumVal" class="svg-text" x="90" y="85" text-anchor="middle"
               font-size="26" font-weight="800" font-family="sans-serif">--%</text>
             <text id="svgHumSubLabel" class="svg-muted" x="90" y="102" text-anchor="middle" font-size="9">relative humidity</text>
-            <!-- delta from setpoint -->
-            <text id="gaugeHumDelta" class="svg-muted" x="90" y="116" text-anchor="middle"
-              font-size="8">Δ SP: ---</text>
           </svg>
 
           <!-- mt-auto: questa card ha meno contenuto della gemella a sinistra;
-               spartendo lo spazio libero fra qui e il set point in fondo, lo
+               spartendo lo spazio libero fra qui e i limiti in fondo, lo
                stacco non si concentra tutto in un buco solo. -->
           <div class="d-flex gap-3 justify-content-center mt-auto w-100">
             <div class="kpi text-center" style="flex:1">
@@ -840,20 +832,9 @@
             </div>
           </div>
 
-          <!-- Set Point, Max e Min sono indipendenti. Max/Min sono gli stessi
-               parametri di Upper/Lower limit in Water & Humidity. -->
+          <!-- Max/Min sono gli stessi parametri di Upper/Lower limit in
+               Water & Humidity (controllo ON/OFF a isteresi). -->
           <div class="w-100 mt-auto pt-3">
-            <div class="sp-ctl">
-              <span class="sp-lbl">Set Point</span>
-              <button type="button" class="sp-step"
-                onclick="bumpSpinbox('setPointHumidity_spinBox', -1, 1)">−</button>
-              <input type="number" step="0.5" min="0" max="100" class="form-control sp-inp"
-                data-sb="setPointHumidity_spinBox"
-                onchange="sendSpinbox('setPointHumidity_spinBox', this.value)">
-              <button type="button" class="sp-step"
-                onclick="bumpSpinbox('setPointHumidity_spinBox', 1, 1)">+</button>
-              <span class="sp-unit">%</span>
-            </div>
             <div class="sp-ctl">
               <span class="sp-lbl">Max Value</span>
               <button type="button" class="sp-step"
@@ -1267,13 +1248,6 @@
         <div class="gcard mb-3">
           <div class="gcard-title">Humidity Hysteresis</div>
           <div class="sb-row">
-            <span class="sb-lbl">Set Point (%)</span>
-            <input type="number" step="0.5" class="form-control sb-inp"
-              id="sb_setPointHumidity_spinBox"
-              data-sb="setPointHumidity_spinBox"
-              onchange="sendSpinbox('setPointHumidity_spinBox', this.value)">
-          </div>
-          <div class="sb-row">
             <span class="sb-lbl">Upper limit (%)</span>
             <input type="number" step="0.1" class="form-control sb-inp"
               id="sb_maxHysteresisValue_humidity_spinBox"
@@ -1291,10 +1265,10 @@
 
         <div class="gcard mb-3">
           <div class="gcard-title">Humidity Low Alarm</div>
-          <!-- Scatta se l'umidità scende sotto (set point - set point * deviation%)
-               per più dei minuti impostati; rientra quando torna >= set point. -->
+          <!-- Scatta se l'umidità scende sotto (Lower limit - Lower limit * deviation%)
+               per più dei minuti impostati; rientra quando torna >= Lower limit. -->
           <div class="sb-row">
-            <span class="sb-lbl">Deviation from set point (%)</span>
+            <span class="sb-lbl">Deviation below lower limit (%)</span>
             <input type="number" step="1" min="0" max="100" class="form-control sb-inp"
               id="sb_humidityAlarmDeviationPercent_spinBox"
               data-sb="humidityAlarmDeviationPercent_spinBox"
@@ -1680,6 +1654,16 @@
       </div>
     </div>
 
+    <!-- Overlay umidificatore: visibile solo con il dataset Humidity -->
+    <div class="gcard mb-2" id="histHumBox" style="padding:.45rem .85rem;display:none">
+      <div class="form-check mb-0">
+        <input class="form-check-input" type="checkbox" id="histShowHumidifier"
+          onchange="loadHistPlot()">
+        <label class="form-check-label i18n-auto" for="histShowHumidifier"
+          style="color:var(--muted);font-size:.8rem">Show humidifier ON/OFF</label>
+      </div>
+    </div>
+
     <!-- Chart area -->
     <div class="gcard mb-2" style="padding:.7rem">
       <div id="histStatus"
@@ -2032,7 +2016,7 @@ const I18N_IT = {
   'Remove Humidity Errors': 'Rimuovi Errori Umidità',
   // Setting labels
   'Upper limit (°C)': 'Limite superiore (°C)', 'Lower limit (°C)': 'Limite inferiore (°C)',
-  'Set Point (°C)': 'Setpoint (°C)', 'Set Point (%)': 'Setpoint (%)',
+  'Set Point (°C)': 'Setpoint (°C)', 'Set Point (%)': 'Setpoint (%)', 'Deviation below lower limit (%)': 'Scostamento sotto il limite inferiore (%)',
   'Set Point': 'Setpoint', 'Max Level': 'Livello Max', 'Max Value': 'Valore Max', 'Min Value': 'Valore Min', 'Min Level': 'Livello Min',
   'Fan Speed': 'Velocità Ventole', 'Speed': 'Velocità',
   'Upper limit (%)': 'Limite superiore (%)', 'Lower limit (%)': 'Limite inferiore (%)',
@@ -2607,20 +2591,6 @@ function updateHumGauge(hum) {
   setStyleOnce(arc, 'stroke', dash > 0 ? '' : 'transparent');
   const humTxt = hum !== null ? hum.toFixed(0) + '%' : '--%';
   if (lbl.textContent !== humTxt) lbl.textContent = humTxt;
-  _lastHum = hum;
-  renderHumDelta();
-}
-
-// Δ rispetto al setpoint, come sul gauge temperatura. Vive in una funzione a
-// parte perché va ricalcolato sia quando cambia la misura sia quando cambia il
-// setpoint, e i due eventi arrivano separati.
-function renderHumDelta() {
-  const dEl = document.getElementById('gaugeHumDelta');
-  if (!dEl) return;
-  const txt = (_lastHum !== null && _humSetpoint !== null)
-    ? 'Δ SP: ' + ((_lastHum - _humSetpoint) >= 0 ? '+' : '') + (_lastHum - _humSetpoint).toFixed(1) + ' %'
-    : 'Δ SP: ---';
-  if (dEl.textContent !== txt) dEl.textContent = txt;
 }
 
 // Gauge ventole: stessa geometria e stesso trucco anti-pallino di quello
@@ -2642,34 +2612,6 @@ function updateFanGauge(pct) {
   if (lbl.textContent !== txt) lbl.textContent = txt;
 }
 
-// Tacca del setpoint sull'arco dell'umidità: stessa costruzione e stessa
-// geometria del gauge temperatura, solo su scala 0–100 %.
-function updateHumGaugeSetpoint(sp) {
-  const tick  = document.getElementById('gaugeHumSpTick');
-  const title = document.getElementById('gaugeHumSpTickTitle');
-  if (!tick) return;
-
-  renderHumDelta();
-
-  if (sp === null || sp === undefined || !isFinite(sp)) {
-    tick.setAttribute('opacity', '0');
-    if (title) title.textContent = '';
-    return;
-  }
-
-  const rad = (135 + humFrac(sp) * 270) * Math.PI / 180;
-  const cx = 90, cy = 90, rIn = 54, rOut = 71;
-
-  tick.setAttribute('x1', (cx + rIn  * Math.cos(rad)).toFixed(2));
-  tick.setAttribute('y1', (cy + rIn  * Math.sin(rad)).toFixed(2));
-  tick.setAttribute('x2', (cx + rOut * Math.cos(rad)).toFixed(2));
-  tick.setAttribute('y2', (cy + rOut * Math.sin(rad)).toFixed(2));
-  // fuori scala → tacca smorzata
-  tick.setAttribute('opacity', (sp >= HUM_GAUGE_MIN && sp <= HUM_GAUGE_MAX) ? '0.95' : '0.35');
-  if (title) title.textContent = 'Setpoint ' + sp.toFixed(1) + ' %';
-}
-
-// Tacche dei limiti di isteresi: stessa geometria di quella del setpoint.
 function updateHumGaugeLimit(id, label, val) {
   const tick = document.getElementById(id);
   if (!tick) return;
@@ -2808,8 +2750,6 @@ function incubationPhase(passed, total) {
 let _setpoint = null;
 // Riferimenti mostrati sui gauge/serbatoio della dashboard: arrivano dagli
 // stessi spinbox delle pagine di controllo, quindi non possono divergere.
-let _humSetpoint = null;
-let _lastHum = null;
 // Ultimi valori disegnati: servono a ridipingere gauge e bussola quando cambia
 // il tema, senza dover aspettare il prossimo aggiornamento dall'Arduino.
 let _lastAvg = null;
@@ -3051,9 +2991,6 @@ function applySpinbox(name, value) {
     _setpoint = num;
     setText('hv-sp', _setpoint.toFixed(1) + ' °C');
     updateTempGaugeSetpoint(_setpoint);
-  } else if (name === 'setPointHumidity_spinBox') {
-    _humSetpoint = isFinite(num) ? num : null;
-    updateHumGaugeSetpoint(_humSetpoint);
   } else if (name === 'maxHysteresisValue_humidity_spinBox') {
     updateHumGaugeLimit('gaugeHumMaxTick', 'Max umidità', num);
   } else if (name === 'minHysteresisValue_humidity_spinBox') {

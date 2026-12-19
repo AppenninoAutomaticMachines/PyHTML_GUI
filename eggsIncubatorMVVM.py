@@ -874,12 +874,11 @@ class MainSoftwareThread(threading.Thread):
         self.current_humidifier_output_control = False # variabile che mi ricorda lo stato attuale dell'elettrovalvola pneumatica
 
         # HUMIDITY LOW ALARM: scatta se l'umidità scende sotto
-        # (set point - set point * deviation%) e ci resta per più di time_minutes.
-        self.humidity_setpoint = None
-        self.humidity_alarm_deviation_percent = 20.0  # es. 20% -> soglia = set point * 0.8
+        # (limite inferiore - limite inferiore * deviation%) e ci resta per più di time_minutes.
+        self.humidity_alarm_deviation_percent = 20.0  # es. 20% con limite inferiore 25 -> soglia = 25 * 0.8 = 20
         self.humidity_alarm_time_minutes = 20         # minuti di permanenza sotto soglia prima dell'allarme
         self._humidity_below_threshold_since = None   # istante in cui l'umidità è scesa sotto soglia, None se sopra
-        self._humidity_low_alarm_active = False       # True fra l'invio dell'allarme e il rientro (>= set point)
+        self._humidity_low_alarm_active = False       # True fra l'invio dell'allarme e il rientro (>= limite inferiore)
 
         self.whc = self.HysteresisController(lower_limit = 1.0, upper_limit = 4.0) # water hysteresis controller
         self.current_waterLevel_output_control = False # variabile che mi ricorda lo stato attuale dell'elettrovalvola per l'acqua
@@ -1497,9 +1496,6 @@ class MainSoftwareThread(threading.Thread):
             # eco alla vista: allinea le due pagine, il gauge e lo stato ricordato
             self.update_spinbox_value.emit(spinbox_name, rounded_value)
 
-        elif spinbox_name == "setPointHumidity_spinBox":
-            self.apply_humidity_setpoint(rounded_value)
-
         elif spinbox_name == "humidityAlarmDeviationPercent_spinBox":
             clamped_value = min(max(rounded_value, 0.0), 100.0)
             self.humidity_alarm_deviation_percent = clamped_value
@@ -1584,44 +1580,23 @@ class MainSoftwareThread(threading.Thread):
             # vede il valore aggiornato finché non ricarica la pagina.
             self.update_spinbox_value.emit("fanSpeed_spinBox", clamped_value)
 
-    def get_humidity_setpoint(self):
-        """
-        Setpoint di riferimento (Δ SP e allarme umidità bassa), indipendente
-        dai limiti di isteresi. Se non è ancora noto, centro della banda.
-        """
-        if self.humidity_setpoint is None:
-            return round((self.hhc.get_upper_limit() + self.hhc.get_lower_limit()) / 2.0, 1)
-        return self.humidity_setpoint
-
-    def publish_humidity_setpoint(self):
-        """Invia il setpoint alla vista."""
-        setpoint = self.get_humidity_setpoint()
-        self.spinbox_values["setPointHumidity_spinBox"] = setpoint
-        self.update_spinbox_value.emit("setPointHumidity_spinBox", setpoint)
-
-    def apply_humidity_setpoint(self, setpoint):
-        """Memorizza il setpoint senza modificare i limiti di isteresi."""
-        self.humidity_setpoint = round(min(max(setpoint, 0.0), 100.0), 1)
-        self.save_parameter('HUMIDITY_SETPOINT', self.humidity_setpoint)
-        self.publish_humidity_setpoint()
-
     def check_humidity_low_alarm(self, current_humidity):
         """
-        Allarme umidità bassa persistente. Soglia = set point - set point *
-        (humidity_alarm_deviation_percent / 100): es. set point 50% e
-        deviazione 20% -> soglia 40%.
+        Allarme umidità bassa persistente, riferito al limite inferiore
+        dell'isteresi dell'umidificatore (Min Value). Soglia = limite inferiore -
+        limite inferiore * (humidity_alarm_deviation_percent / 100): es. limite
+        inferiore 40% e deviazione 20% -> soglia 32%.
 
         Il messaggio di allarme viene inviato una sola volta, al superamento
         della permanenza sotto soglia (humidity_alarm_time_minutes, default
         20 min) - non ripetutamente finché la condizione persiste. Rientra
         (si "riarma" per un eventuale evento successivo) solo quando
-        l'umidità torna >= set point, non appena risale sopra la soglia: una
-        isteresi volutamente più larga di quella del controllore, per non
-        rimandare un "tutto ok" mentre l'umidità sta ancora oscillando poco
-        sopra la soglia di allarme.
+        l'umidità torna >= limite inferiore, non appena risale sopra la soglia:
+        una isteresi volutamente più larga, per non rimandare un "tutto ok"
+        mentre l'umidità sta ancora oscillando poco sopra la soglia di allarme.
         """
-        setpoint = self.get_humidity_setpoint()
-        threshold = setpoint - setpoint * (self.humidity_alarm_deviation_percent / 100.0)
+        lower_limit = self.hhc.get_lower_limit()
+        threshold = lower_limit - lower_limit * (self.humidity_alarm_deviation_percent / 100.0)
 
         if current_humidity < threshold:
             if self._humidity_below_threshold_since is None:
@@ -1631,12 +1606,12 @@ class MainSoftwareThread(threading.Thread):
                 and (time.time() - self._humidity_below_threshold_since) >= self.humidity_alarm_time_minutes * 60.0
             ):
                 self._humidity_low_alarm_active = True
-                self.signal_alarm("Humidity level < set point level for too much time! check water level!")
+                self.signal_alarm("Humidity level < lower limit for too much time! check water level!")
         else:
             self._humidity_below_threshold_since = None
-            if current_humidity >= setpoint and self._humidity_low_alarm_active:
+            if current_humidity >= lower_limit and self._humidity_low_alarm_active:
                 self._humidity_low_alarm_active = False
-                self.signal_normal_operation("Humidity level back to set point: alarm cleared.")
+                self.signal_normal_operation("Humidity level back above lower limit: alarm cleared.")
 
     def handle_intialization_step(self, value_name, value):
         rounded_value = round(value, 1)
@@ -1648,10 +1623,6 @@ class MainSoftwareThread(threading.Thread):
             self.hhc.set_upper_limit(rounded_value)
         elif value_name == "minHysteresisValue_humidity_spinBox":
             self.hhc.set_lower_limit(rounded_value)
-        elif value_name == "setPointHumidity_spinBox":
-            # Valore di default della vista: quello vero viene caricato dal file
-            # dei parametri, quindi qui non si applica nulla.
-            pass
         elif value_name == "humidityAlarmDeviationPercent_spinBox":
             self.humidity_alarm_deviation_percent = rounded_value
         elif value_name == "humidityAlarmTimeMinutes_spinBox":
@@ -2385,16 +2356,7 @@ class MainSoftwareThread(threading.Thread):
             self.update_spinbox_value.emit("maxHysteresisValue_humidity_spinBox", hhc_upper_limit)
             self.update_spinbox_value.emit("minHysteresisValue_humidity_spinBox", hhc_lower_limit)
 
-        # HUMIDITY SETPOINT: parametro a sé. Al primo avvio parte dal centro
-        # della banda e viene salvato.
-        humidity_setpoint = self.load_parameter('HUMIDITY_SETPOINT')
-        if humidity_setpoint is None:
-            humidity_setpoint = self.get_humidity_setpoint()
-            self.save_parameter('HUMIDITY_SETPOINT', humidity_setpoint)
-        self.humidity_setpoint = humidity_setpoint
-        self.publish_humidity_setpoint()
-
-        # HUMIDITY LOW ALARM (scostamento % dal set point + minuti di persistenza)
+        # HUMIDITY LOW ALARM (scostamento % dal limite inferiore + minuti di persistenza)
         humidity_alarm_deviation_percent = self.load_parameter('HUMIDITY_ALARM_DEVIATION_PERCENT')
         if humidity_alarm_deviation_percent is not None:
             self.humidity_alarm_deviation_percent = humidity_alarm_deviation_percent
@@ -3651,7 +3613,6 @@ class WebBridge:
             ("minHysteresisValue_temperature_spinBox",      37.5),
             ("maxHysteresisValue_humidity_spinBox",         45.0),
             ("minHysteresisValue_humidity_spinBox",         25.0),
-            ("setPointHumidity_spinBox",                    35.0),
             ("humidityAlarmDeviationPercent_spinBox",       20.0),
             ("humidityAlarmTimeMinutes_spinBox",            20.0),
             ("maxHysteresisValue_waterLevelControl_spinBox", 4.0),
