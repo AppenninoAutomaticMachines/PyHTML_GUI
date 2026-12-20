@@ -276,6 +276,27 @@ const unsigned long waterWeight_timeInterval = 10000;
 unsigned long last_waterWeight_measurementTime;
 
 float waterWeight_saturated = 5000.0;
+
+/* INTERBLOCCO UMIDIFICATORE - LIVELLO ACQUA
+   Se il peso dell'acqua scende sotto il minimo la pompa dell'umidificatore va fermata
+   (a secco si rovina). Sta nel firmware perché è qui che si legge la cella di carico e
+   perché il controllo gira a ogni loop(), anche con il PC bloccato o scollegato.
+   - waterWeight può contenere il valore "saturato" (5000 g) mentre il motore gira:
+     per l'interblocco si usa solo l'ultima misura REALE della cella.
+   - Finché non c'è una misura reale (primi secondi dopo l'avvio) l'umidificatore è vietato.
+   - Soglia minima in grammi, inviata da Python con WMIN01 (livello minimo del serbatoio);
+     prima del primo WMIN01 vale WATER_MIN_DEFAULT_G.
+   - Isteresi di ripartenza: si riabilita solo da minimo + WATER_RESUME_MARGIN_G. */
+#define WATER_MIN_DEFAULT_G   1000.0f
+#define WATER_RESUME_MARGIN_G  100.0f
+float waterWeightMeasured = 0.0f;
+bool  waterWeightMeasuredValid = false;
+float water_min_g = WATER_MIN_DEFAULT_G;
+bool  waterLockout = true;             // true = umidificatore vietato
+bool  waterInterlockTripped = false;   // true = un comando/uscita dell'umidificatore è stato bloccato
+inline bool waterAllowsHumidifier() {
+  return !waterLockout;
+}
 /* END HX711 WEIGHT CONTROL LOAD CELL */
 
 
@@ -404,6 +425,7 @@ int  readFromBoard();
 bool computePatternState(LightPattern pattern, unsigned long elapsed);
 void updateSignalOutput(SignalOutput &out);
 void setMachineSignal(MachineSignal sig);
+void updateWaterLockout();
 void queueOutgoing(const char *fmt, ...);
 void trimInPlace(char *s);
 bool splitCommand(const char *input,
@@ -637,7 +659,13 @@ void loop() {
 
         if (strcmp(tag, "HUMER01") == 0) {
           if (strcmp(value, "True") == 0) {
-            digitalWrite(HUMIDIFIER_PIN, HIGH);
+            if (waterAllowsHumidifier()) {
+              digitalWrite(HUMIDIFIER_PIN, HIGH);
+            } else {
+              // Interblocco: acqua sotto il minimo, pompa ferma.
+              digitalWrite(HUMIDIFIER_PIN, LOW);
+              waterInterlockTripped = true;
+            }
           } else if (strcmp(value, "False") == 0) {
             digitalWrite(HUMIDIFIER_PIN, LOW);
           }
@@ -696,6 +724,17 @@ void loop() {
           fan_speed_cmd = f;
           fan_speed_last_cmd = f;
           analogWrite(FAN_PWM_PIN, (int)(fan_speed_cmd * 255.0f + 0.5f));
+          if(strlen(uid) > 0){
+              snprintf(pendingACK, sizeof(pendingACK), "<%s, %s, %s>", tag, value, uid);
+          }
+        }
+
+        if (strcmp(tag, "WMIN01") == 0) {
+          // livello minimo dell'acqua in grammi (Python lo rinvia periodicamente)
+          float g = atof(value);
+          if (g < 0.0f) g = 0.0f;
+          if (g > 10000.0f) g = 10000.0f;
+          water_min_g = g;
           if(strlen(uid) > 0){
               snprintf(pendingACK, sizeof(pendingACK), "<%s, %s, %s>", tag, value, uid);
           }
@@ -851,12 +890,25 @@ void loop() {
         scale.power_up();
         waterWeight = scale.get_units(5);
         waterWeight = round(waterWeight * 10.0) / 10.0;
+        waterWeightMeasured = waterWeight;      // misura reale, per l'interblocco umidificatore
+        waterWeightMeasuredValid = true;
         scale.power_down();
         last_waterWeight_measurementTime = millis();
       }
     }
   }
 #endif
+
+  /* Interblocco umidificatore: applicato a ogni giro, a monte dell'uscita */
+  updateWaterLockout();
+  if (!waterAllowsHumidifier()) {
+    if (digitalRead(HUMIDIFIER_PIN)) {
+      waterInterlockTripped = true;
+    }
+    digitalWrite(HUMIDIFIER_PIN, LOW);
+  } else {
+    waterInterlockTripped = false;
+  }
 
   /* DHT22 HUMIDITY SENSOR */
   /* In simulation, humidity_fromDHT22 and temp_fromDHT22 are updated by sim_generateSensors() */
@@ -1177,6 +1229,7 @@ void loop() {
     queueOutgoing("<UPT,%lu>", millis());
     queueOutgoing("<MEM,%d>", freeRam());
     queueOutgoing("<HINT,%d>", heaterInterlockTripped ? 1 : 0);   // 1 = interblocco riscaldatore-ventola intervenuto
+    queueOutgoing("<WINT,%d>", waterInterlockTripped ? 1 : 0);    // 1 = interblocco umidificatore-livello acqua intervenuto
 
     gotTemperatures = false;
   }
@@ -1482,6 +1535,27 @@ void updateSignalOutput(SignalOutput &out) {
   if (newState != out.currentState) {
     out.currentState = newState;
     digitalWrite(out.pin, newState ? HIGH : LOW);
+  }
+}
+
+/*
+   Aggiorna waterLockout dall'ultima misura reale della cella di carico, con isteresi:
+   blocca sotto il minimo, sblocca da minimo + margine. Senza misura valida resta bloccato.
+*/
+void updateWaterLockout() {
+#if SIMULATION
+  float w = waterWeight;
+  bool valid = true;
+#else
+  float w = waterWeightMeasured;
+  bool valid = waterWeightMeasuredValid;
+#endif
+  if (!valid) {
+    waterLockout = true;
+  } else if (w < water_min_g) {
+    waterLockout = true;
+  } else if (w >= water_min_g + WATER_RESUME_MARGIN_G) {
+    waterLockout = false;
   }
 }
 

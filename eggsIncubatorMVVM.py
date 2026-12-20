@@ -157,9 +157,10 @@ BROWSER_LITE_MODE = None
     "ELV01" = tag che riguarda il comando alla ELECTRO VALVE 01 = valvola per riempire il contenitore dell'acqua
     "PWM01" = è un valore INTERO da 0 a 255 che è il valore di PWM che Arduino deve impostare in uscita per far funzionare SSR con regolatore PID per la temperatura
     "FAN01" = valore FLOAT da 0.0 a 1.0 (percentuale/100) per il duty cycle PWM delle ventole di ricircolo aria
+    "WMIN01" = livello minimo dell'acqua in GRAMMI: sotto questo peso il firmware tiene spento l'umidificatore (pompa)
 """
 identifiers = ["TMP", "HUM", "HTP", "IND", "EXTT", "WGT"]  # Global variable
-command_tags = ["HTR01", "HUMER01", "STPR01", "ELV01", "PWM01", "FAN01", "SIG01"]
+command_tags = ["HTR01", "HUMER01", "STPR01", "ELV01", "PWM01", "FAN01", "WMIN01", "SIG01"]
 
 # Classi di messaggio per la torretta luminosa (vedi SIG01 lato Arduino):
 # verde = normal operation, arancione = warning, rosso = alarm (attiva anche il buzzer).
@@ -419,6 +420,7 @@ class SerialThread(threading.Thread):
         # Diagnostica scheda (tag UPT/MEM nel frame periodico)
         self.board_uptime_ms = None
         self.heater_interlock_active = False   # tag HINT: interblocco riscaldatore-ventola del firmware
+        self.water_interlock_active = False    # tag WINT: interblocco umidificatore-livello acqua del firmware
         # Diagnostica lato PC dei "buchi" fra frame: quanto è durata al massimo
         # l'elaborazione di un frame (emit sincrono nel thread di lettura) e la
         # massima pausa fra due giri del ciclo di lettura, dall'ultimo frame UPT.
@@ -691,6 +693,20 @@ class SerialThread(threading.Thread):
                                 'INFO', "Interblocco riscaldatore-ventola rientrato.")
                     continue
 
+                if info_name == "WINT":
+                    active = int(float(info_value)) == 1
+                    if active != serial_thread_instance.water_interlock_active:
+                        serial_thread_instance.water_interlock_active = active
+                        if active:
+                            self.serial_thread_log_message(
+                                'WARNING',
+                                "💧 INTERBLOCCO UMIDIFICATORE: acqua sotto il livello minimo, il firmware "
+                                "tiene ferma la pompa. Riparte quando il livello risale.")
+                        else:
+                            self.serial_thread_log_message(
+                                'INFO', "Interblocco umidificatore-livello acqua rientrato.")
+                    continue
+
                 if info_name == "UPT":
                     # DIAGNOSTICA dei "silenzi" di ~2.4 s sulla seriale.
                     # L'uptime della scheda distingue le tre cause possibili, che
@@ -883,6 +899,10 @@ class MainSoftwareThread(threading.Thread):
         self._last_pwm_sent_time = 0.0   # 0.0 -> il primo invio parte subito
         self.PWM_RESEND_INTERVAL_SEC = 5.0
         self._last_fan_refresh_time = 0.0
+        # Livello acqua sotto il minimo: l'umidificatore viene comandato OFF (il firmware
+        # lo impone comunque; qui si tiene allineato quello che il PC crede di aver acceso).
+        self._water_lockout = False
+        self.WATER_LOCKOUT_RESUME_MARGIN_KG = 0.1
 
         # Riallineamento dopo un riavvio della scheda: vedi handle_board_reset
         self._last_board_resync_time = 0.0
@@ -1092,6 +1112,8 @@ class MainSoftwareThread(threading.Thread):
             if (time.time() - self._last_fan_refresh_time) >= self.PWM_RESEND_INTERVAL_SEC:
                 self._last_fan_refresh_time = time.time()
                 self.queue_command("FAN01", round(self.fan_speed_percent / 100.0, 3))
+                # livello minimo acqua (kg -> g) per l'interblocco umidificatore del firmware
+                self.queue_command("WMIN01", int(round(self.whc.get_lower_limit() * 1000)))
                 
             # statistiche giorni di incubata - controllo dei giorni passati
             # if time or cambia start date or cambia duration
@@ -1332,6 +1354,7 @@ class MainSoftwareThread(threading.Thread):
         # Le ventole non dipendono dal riscaldatore: setup() le rimette a 0 su
         # ogni riavvio, quindi vanno riallineate a prescindere dal ramo sopra.
         self.queue_command("FAN01", round(self.fan_speed_percent / 100.0, 3))
+        self.queue_command("WMIN01", int(round(self.whc.get_lower_limit() * 1000)))
 
     def stop(self):
         self.running = False
@@ -1961,7 +1984,9 @@ class MainSoftwareThread(threading.Thread):
         # è un frame parziale, non un guasto del sensore.
         if current_humidities:
             self.hhc.update(list(current_humidities.values()))
-        current_state = self.hhc.get_output_control()
+        # Acqua sotto il minimo: umidificatore OFF anche se il controllo (o la modalità
+        # forceON) lo chiederebbe, per non far lavorare la pompa a secco.
+        current_state = self.hhc.get_output_control() and not self._water_lockout
 
         if current_state != self._last_output_state_hhc:
             self._last_output_change_time_hhc = time.time()
@@ -1990,6 +2015,19 @@ class MainSoftwareThread(threading.Thread):
         # Idem: senza lettura della cella di carico non si tocca l'elettrovalvola.
         if weights_kg:
             self.whc.update(saturated_weights)
+            water_mean_kg = sum(saturated_weights) / len(saturated_weights)
+            water_min_kg = self.whc.get_lower_limit()
+            if water_mean_kg < water_min_kg:
+                if not self._water_lockout:
+                    self._water_lockout = True
+                    self.main_software_thread_log_message(
+                        'WARNING',
+                        f"💧 Acqua {water_mean_kg:.1f} kg sotto il minimo ({water_min_kg:.1f} kg): "
+                        f"umidificatore forzato OFF per proteggere la pompa")
+            elif self._water_lockout and water_mean_kg >= water_min_kg + self.WATER_LOCKOUT_RESUME_MARGIN_KG:
+                self._water_lockout = False
+                self.main_software_thread_log_message(
+                    'INFO', f"💧 Acqua {water_mean_kg:.1f} kg: umidificatore di nuovo abilitato")
         current_state = self.whc.get_output_control()
 
         if current_state != self._last_output_state_whc:
