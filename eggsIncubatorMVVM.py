@@ -418,6 +418,7 @@ class SerialThread(threading.Thread):
 
         # Diagnostica scheda (tag UPT/MEM nel frame periodico)
         self.board_uptime_ms = None
+        self.heater_interlock_active = False   # tag HINT: interblocco riscaldatore-ventola del firmware
         # Diagnostica lato PC dei "buchi" fra frame: quanto è durata al massimo
         # l'elaborazione di un frame (emit sincrono nel thread di lettura) e la
         # massima pausa fra due giri del ciclo di lettura, dall'ultimo frame UPT.
@@ -676,6 +677,20 @@ class SerialThread(threading.Thread):
                     serial_thread_instance.board_free_ram = int(float(info_value))
                     continue
 
+                if info_name == "HINT":
+                    active = int(float(info_value)) == 1
+                    if active != serial_thread_instance.heater_interlock_active:
+                        serial_thread_instance.heater_interlock_active = active
+                        if active:
+                            self.serial_thread_log_message(
+                                'ALARM',
+                                "⛔ INTERBLOCCO RISCALDATORE: ventole sotto soglia, il firmware "
+                                "tiene spento il riscaldatore. Controllare il duty delle ventole.")
+                        else:
+                            self.serial_thread_log_message(
+                                'INFO', "Interblocco riscaldatore-ventola rientrato.")
+                    continue
+
                 if info_name == "UPT":
                     # DIAGNOSTICA dei "silenzi" di ~2.4 s sulla seriale.
                     # L'uptime della scheda distingue le tre cause possibili, che
@@ -867,6 +882,7 @@ class MainSoftwareThread(threading.Thread):
         self.last_pwm_sent = 0.0
         self._last_pwm_sent_time = 0.0   # 0.0 -> il primo invio parte subito
         self.PWM_RESEND_INTERVAL_SEC = 5.0
+        self._last_fan_refresh_time = 0.0
 
         # Riallineamento dopo un riavvio della scheda: vedi handle_board_reset
         self._last_board_resync_time = 0.0
@@ -1069,6 +1085,13 @@ class MainSoftwareThread(threading.Thread):
                 self.last_alive_to_arduino_time = time.time()
                 self.alive_to_arduino_state = not self.alive_to_arduino_state
                 self.queue_command("ALIVE", self.alive_to_arduino_state)
+
+            # Rinvio periodico del duty ventole (come PWM01): se il firmware le ha spente
+            # per una perdita di comunicazione, o il comando è andato perso, la scheda si
+            # riallinea entro pochi secondi invece di restare ferma finché non si tocca il valore.
+            if (time.time() - self._last_fan_refresh_time) >= self.PWM_RESEND_INTERVAL_SEC:
+                self._last_fan_refresh_time = time.time()
+                self.queue_command("FAN01", round(self.fan_speed_percent / 100.0, 3))
                 
             # statistiche giorni di incubata - controllo dei giorni passati
             # if time or cambia start date or cambia duration

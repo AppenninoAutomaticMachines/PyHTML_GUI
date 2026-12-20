@@ -186,7 +186,23 @@ unsigned long lastCmdMs = 0;
 /* END HEATER SECTION */
 
 /* FAN SECTION - ventole ricircolo aria: PWM diretto (non è un SSR, niente finestra software) */
-float fan_speed_cmd = 0.0f; // 0.0 (spente) ... 1.0 (velocità massima)
+float fan_speed_cmd = 0.0f; // duty APPLICATO alle ventole: 0.0 (spente) ... 1.0 (velocità massima)
+// Ultimo valore chiesto da Python. fan_speed_cmd viene azzerato dal failsafe di perdita
+// comunicazione; questo resta, così al ritorno del collegamento la ventola si riaccende
+// da sola senza dipendere dal fatto che Python rinvii il comando.
+float fan_speed_last_cmd = 0.0f;
+
+/* INTERBLOCCO RISCALDATORE - VENTOLA
+   Il riscaldatore (relè HEATER_PIN e SSR HEATER_PWM_PIN) può essere acceso SOLO se le
+   ventole di ricircolo hanno un duty applicato >= HEATER_MIN_FAN_DUTY. Senza flusso
+   d'aria la resistenza si surriscalda. Vale per qualunque causa (fan spenta dal
+   failsafe, comando FAN01 basso, riavvio): il controllo è rifatto a ogni giro di loop().
+   Si basa sul duty comandato, non c'è un tachimetro che confermi che la ventola giri. */
+#define HEATER_MIN_FAN_DUTY 0.50f
+bool heaterInterlockTripped = false;   // true = un comando/uscita del riscaldatore è stato bloccato
+inline bool fanAllowsHeater() {
+  return fan_speed_cmd >= HEATER_MIN_FAN_DUTY;
+}
 /* END FAN SECTION */
 
 /* CCW_LS */
@@ -588,6 +604,10 @@ void loop() {
             // autonomia, ora si riallinea a Python.
             commsLossAlarmActive = false;
             setMachineSignal(lastCommandedMachineSignal);
+            // Il failsafe aveva spento le ventole: si riportano all'ultimo valore chiesto
+            // da Python (Python non lo rinvia da solo: il collegamento non è un reset).
+            fan_speed_cmd = fan_speed_last_cmd;
+            analogWrite(FAN_PWM_PIN, (int)(fan_speed_cmd * 255.0f + 0.5f));
           }
           if (strcmp(value, "True") == 0) {
             alive_bit = true;
@@ -600,7 +620,13 @@ void loop() {
 
         if (strcmp(tag, "HTR01") == 0) {
           if (strcmp(value, "True") == 0) {
-            digitalWrite(HEATER_PIN, HIGH);
+            if (fanAllowsHeater()) {
+              digitalWrite(HEATER_PIN, HIGH);
+            } else {
+              // Interblocco: ventole sotto soglia, il comando non viene eseguito.
+              digitalWrite(HEATER_PIN, LOW);
+              heaterInterlockTripped = true;
+            }
           } else if (strcmp(value, "False") == 0) {
             digitalWrite(HEATER_PIN, LOW);
           }
@@ -652,6 +678,10 @@ void loop() {
           float u = atof(value);
           if (u < 0.0f) u = 0.0f;
           if (u > 1.0f) u = 1.0f;
+          if (u > 0.0f && !fanAllowsHeater()) {
+            u = 0.0f;                       // interblocco ventola: duty riscaldatore rifiutato
+            heaterInterlockTripped = true;
+          }
           u_cmd = u;
           lastCmdMs = millis();   // alimenta il failsafe della sezione HEATER
           if(strlen(uid) > 0){
@@ -664,6 +694,7 @@ void loop() {
           if (f < 0.0f) f = 0.0f;
           if (f > 1.0f) f = 1.0f;
           fan_speed_cmd = f;
+          fan_speed_last_cmd = f;
           analogWrite(FAN_PWM_PIN, (int)(fan_speed_cmd * 255.0f + 0.5f));
           if(strlen(uid) > 0){
               snprintf(pendingACK, sizeof(pendingACK), "<%s, %s, %s>", tag, value, uid);
@@ -714,6 +745,7 @@ void loop() {
       digitalWrite(HUMIDIFIER_PIN, LOW);
       digitalWrite(WATER_ELECTROVALVE_PIN, LOW);
       analogWrite(HEATER_PWM_PIN, 0);
+      u_cmd = 0.0f;   // altrimenti il duty del riscaldatore continuava fino a FAILSAFE_MS (30 s)
       analogWrite(FAN_PWM_PIN, 0);
       fan_speed_cmd = 0.0f;
     }
@@ -780,6 +812,23 @@ void loop() {
   */
   if (now - lastCmdMs > FAILSAFE_MS) {
     u_cmd = 0.0f;
+  }
+
+  /* Interblocco ventola: applicato qui, a monte dell'uscita, a ogni giro di loop().
+     Se le ventole non sono sopra soglia il riscaldatore viene tenuto spento comunque
+     sia arrivato il comando o qualunque cosa sia successa dopo (es. ventola abbassata
+     mentre il riscaldatore era già acceso). */
+  if (!fanAllowsHeater()) {
+    if (u_cmd > 0.0f) {
+      u_cmd = 0.0f;
+      heaterInterlockTripped = true;
+    }
+    if (digitalRead(HEATER_PIN)) {
+      heaterInterlockTripped = true;
+    }
+    digitalWrite(HEATER_PIN, LOW);
+  } else {
+    heaterInterlockTripped = false;
   }
 
   if (now - windowStart >= WINDOW_MS) {
@@ -1127,6 +1176,7 @@ void loop() {
     */
     queueOutgoing("<UPT,%lu>", millis());
     queueOutgoing("<MEM,%d>", freeRam());
+    queueOutgoing("<HINT,%d>", heaterInterlockTripped ? 1 : 0);   // 1 = interblocco riscaldatore-ventola intervenuto
 
     gotTemperatures = false;
   }
