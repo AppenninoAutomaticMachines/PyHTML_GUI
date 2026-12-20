@@ -418,6 +418,12 @@ class SerialThread(threading.Thread):
 
         # Diagnostica scheda (tag UPT/MEM nel frame periodico)
         self.board_uptime_ms = None
+        # Diagnostica lato PC dei "buchi" fra frame: quanto è durata al massimo
+        # l'elaborazione di un frame (emit sincrono nel thread di lettura) e la
+        # massima pausa fra due giri del ciclo di lettura, dall'ultimo frame UPT.
+        self.max_emit_duration_s = 0.0
+        self.max_loop_gap_s = 0.0
+        self._last_loop_t = None
         self.board_free_ram = None
         self.last_boot_log_time = 0.0
         self.boot_burst_count = 0
@@ -479,6 +485,10 @@ class SerialThread(threading.Thread):
         
         try:
             while self.running:
+                now_loop = time.monotonic()
+                if self._last_loop_t is not None:
+                    self.max_loop_gap_s = max(self.max_loop_gap_s, now_loop - self._last_loop_t)
+                self._last_loop_t = now_loop
                 while self.serial_port.in_waiting > 0:
                     try:
                         dataRead = self.serial_port.read().decode('utf-8')
@@ -518,7 +528,10 @@ class SerialThread(threading.Thread):
                             buffer = ''
 
                             if identifiers_data_list:
+                                t_emit = time.monotonic()
                                 self.data_received.emit(identifiers_data_list)
+                                self.max_emit_duration_s = max(self.max_emit_duration_s,
+                                                               time.monotonic() - t_emit)
                                 identifiers_data_list.clear()
 
                 self._try_send_next_command()
@@ -680,10 +693,20 @@ class SerialThread(threading.Thread):
                                 f"({previous} -> {uptime_ms} ms), RAM libera {ram} B")
                             serial_thread_instance.board_reset_detected.emit()
                         elif (uptime_ms - previous) > 1500:
+                            # Il buco nell'uptime può venire dalla scheda ferma, ma anche dal PC:
+                            # se il thread di lettura è bloccato (es. elaborazione lenta, scrittura
+                            # su SD) il buffer seriale si riempie, i frame in eccesso si perdono e
+                            # l'uptime "salta" lo stesso. I due valori sotto lo distinguono:
+                            # se uno dei due è vicino al buco, la causa è sul PC.
                             self.serial_thread_log_message(
                                 'ALARM',
-                                f"⚠️ STALLO FIRMWARE: {uptime_ms - previous} ms fra due frame "
-                                f"(nessun reset, uptime continuo), RAM libera {ram} B")
+                                f"⚠️ BUCO FRAME: {uptime_ms - previous} ms fra due frame "
+                                f"(nessun reset, uptime continuo), RAM libera {ram} B | "
+                                f"lato PC: elaborazione frame max {serial_thread_instance.max_emit_duration_s * 1000:.0f} ms, "
+                                f"pausa lettura max {serial_thread_instance.max_loop_gap_s * 1000:.0f} ms")
+                    # finestra di misura riparte a ogni frame UPT
+                    serial_thread_instance.max_emit_duration_s = 0.0
+                    serial_thread_instance.max_loop_gap_s = 0.0
                     continue
 
                 if info_value.upper() == "NAN":
