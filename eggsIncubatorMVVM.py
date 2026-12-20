@@ -3903,7 +3903,7 @@ if __name__ == "__main__":
         browser = next((p for p in chrome_candidates if p and shutil.os.path.exists(p)), None)
 
         if browser:
-            subprocess.Popen([
+            args = [
                 browser,
                 '--new-window',
                 '--noerrdialogs',
@@ -3912,8 +3912,17 @@ if __name__ == "__main__":
                 # Chromium tenta di usare gnome-keyring/kwallet e resta bloccato in attesa
                 '--password-store=basic',
                 '--use-mock-keychain',
-                url
-            ])
+            ]
+            popen_kwargs = {}
+            if _is_raspberry_pi():
+                # Sul Raspberry Chromium non riesce a creare il contesto GL (errori
+                # "eglCreateContext ... ES 3.0" nel terminale) e ricade da solo sul
+                # rendering software: lo si dice subito, e si zittiscono i messaggi
+                # del processo GPU che altrimenti finiscono nel terminale del programma.
+                # Per rivederli (debug): commentare la riga stderr.
+                args.append('--disable-gpu')
+                popen_kwargs['stderr'] = subprocess.DEVNULL
+            subprocess.Popen(args + [url], **popen_kwargs)
         else:
             # Fallback: use the system default browser (works on Windows, Linux, macOS)
             webbrowser.open(url)
