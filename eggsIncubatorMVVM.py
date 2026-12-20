@@ -112,7 +112,33 @@ log_message('ERROR', 'This is an error message.')
 # altrimenti si perdono a ogni copia del progetto da una macchina all'altra.
 # "/dev/ttyUSB0"
 # "/dev/ttyACM0"
-portSetup = "/dev/ttyACM0" if sys.platform.startswith("linux") else "COM9"
+#portSetup = "/dev/ttyACM0" if sys.platform.startswith("linux") else "COM9"
+
+def _is_raspberry_pi():
+    for path in ("/proc/device-tree/model", "/sys/firmware/devicetree/base/model"):
+        try:
+            with open(path, "rb") as f:
+                if b"raspberry pi" in f.read().lower():
+                    return True
+        except OSError:
+            pass
+    return False
+
+def detect_serial_port():
+    forced = os.environ.get("INCUBATOR_SERIAL_PORT")
+    if forced:
+        return forced
+    if not sys.platform.startswith("linux"):
+        return "COM9"
+    candidates = ["/dev/ttyUSB0", "/dev/ttyACM0"] if _is_raspberry_pi() \
+        else ["/dev/ttyACM0", "/dev/ttyUSB0"]
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return candidate
+    return candidates[0]
+
+portSetup = detect_serial_port()
+
 
 baudrateSetup = 115200
 timeout = 0.1
