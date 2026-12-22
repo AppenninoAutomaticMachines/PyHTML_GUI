@@ -159,6 +159,10 @@ BROWSER_LITE_MODE = None
     "FAN01" = valore FLOAT da 0.0 a 1.0 (percentuale/100) per il duty cycle PWM delle ventole di ricircolo aria
     "WMIN01" = livello minimo dell'acqua in GRAMMI: sotto questo peso il firmware tiene spento l'umidificatore (pompa)
 """
+# Buchi fra frame: sopra FRAME_GAP_LOG_MS si scrive una riga di log (INFO), solo sopra
+# FRAME_GAP_ALARM_MS diventa ALARM. Sul Raspberry silenzi di qualche secondo sono noti.
+FRAME_GAP_LOG_MS = 1500
+FRAME_GAP_ALARM_MS = 10000
 identifiers = ["TMP", "HUM", "HTP", "IND", "EXTT", "WGT"]  # Global variable
 command_tags = ["HTR01", "HUMER01", "STPR01", "ELV01", "PWM01", "FAN01", "WMIN01", "SIG01"]
 
@@ -723,14 +727,14 @@ class SerialThread(threading.Thread):
                                 f"⚠️ RESET SCHEDA: uptime tornato indietro "
                                 f"({previous} -> {uptime_ms} ms), RAM libera {ram} B")
                             serial_thread_instance.board_reset_detected.emit()
-                        elif (uptime_ms - previous) > 1500:
+                        elif (uptime_ms - previous) > FRAME_GAP_LOG_MS:
                             # Il buco nell'uptime può venire dalla scheda ferma, ma anche dal PC:
                             # se il thread di lettura è bloccato (es. elaborazione lenta, scrittura
                             # su SD) il buffer seriale si riempie, i frame in eccesso si perdono e
                             # l'uptime "salta" lo stesso. I due valori sotto lo distinguono:
                             # se uno dei due è vicino al buco, la causa è sul PC.
                             self.serial_thread_log_message(
-                                'ALARM',
+                                'ALARM' if (uptime_ms - previous) > FRAME_GAP_ALARM_MS else 'INFO',
                                 f"⚠️ BUCO FRAME: {uptime_ms - previous} ms fra due frame "
                                 f"(nessun reset, uptime continuo), RAM libera {ram} B | "
                                 f"lato PC: elaborazione frame max {serial_thread_instance.max_emit_duration_s * 1000:.0f} ms, "
@@ -3947,6 +3951,169 @@ class WebBridge:
         socketio.emit('machine_message', message)
 
 
+class StallMonitor(threading.Thread):
+    """
+    Diagnostica dei blocchi del programma (Linux/Raspberry). Si sveglia ogni 0.25 s:
+    - se si sveglia IN RITARDO (> LATE_S) è fermo tutto il processo o l'intera macchina:
+      scrive una riga con CPU (user/sys/iowait/steal), swap, memoria, pressione PSI,
+      temperatura, throttling/sotto-tensione (vcgencmd) e i processi più attivi nel
+      periodo del blocco. Distingue CPU saturata, I/O della SD, swap, alimentazione.
+    - se è puntuale ma il thread seriale non gira da > SERIAL_STALE_S, stampa lo stack
+      del thread seriale: dice in quale riga è bloccato.
+    Il resoconto va nel terminale, nel log dell'applicazione e in stall_diagnostics.log.
+    """
+    TICK_S = 0.25
+    LATE_S = 1.0
+    SERIAL_STALE_S = 2.5
+
+    def __init__(self, main_thread):
+        super().__init__(daemon=True, name="StallMonitor")
+        self.main_thread = main_thread
+        self._log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stall_diagnostics.log")
+        self._last_dump_t = 0.0
+        self._hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+    @staticmethod
+    def _read(path):
+        try:
+            with open(path, "r") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def _proc_ticks(self):
+        out = {}
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                with open(f"/proc/{d}/stat", "rb") as f:
+                    raw = f.read().decode("utf-8", "replace")
+                rp = raw.rindex(")")
+                comm = raw[raw.index("(") + 1:rp]
+                fields = raw[rp + 2:].split()
+                out[int(d)] = (comm, int(fields[11]) + int(fields[12]))   # utime + stime
+            except (OSError, ValueError, IndexError):
+                pass
+        return out
+
+    def _snapshot(self):
+        snap = {"t": time.monotonic()}
+        first = self._read("/proc/stat").split("\n", 1)[0].split()[1:9]
+        snap["cpu"] = [int(x) for x in first] if len(first) == 8 else [0] * 8
+        vm = {}
+        for line in self._read("/proc/vmstat").splitlines():
+            k, _, v = line.partition(" ")
+            if k in ("pswpin", "pswpout", "pgmajfault"):
+                vm[k] = int(v)
+        snap["vm"] = vm
+        snap["procs"] = self._proc_ticks()
+        return snap
+
+    def _psi(self, name):
+        for line in self._read(f"/proc/pressure/{name}").splitlines():
+            if line.startswith("some"):
+                for part in line.split():
+                    if part.startswith("avg10="):
+                        return part[6:]
+        return "n/d"
+
+    def _throttled(self):
+        import shutil, subprocess
+        exe = shutil.which("vcgencmd")
+        if not exe:
+            return "n/d"
+        try:
+            out = subprocess.run([exe, "get_throttled"], capture_output=True, text=True, timeout=2).stdout.strip()
+            val = int(out.split("=")[1], 16)
+        except Exception:
+            return "n/d"
+        names = {0: "SOTTO-TENSIONE ora", 1: "freq. limitata ora", 2: "THROTTLING ora", 3: "limite temp. ora",
+                 16: "sotto-tensione da boot", 17: "freq. limitata da boot", 18: "throttling da boot", 19: "limite temp. da boot"}
+        flags = [n for b, n in names.items() if val & (1 << b)]
+        return f"{out.split('=')[1]} [{', '.join(flags) if flags else 'ok'}]"
+
+    def _log(self, level, text):
+        line = f"[{level}] {text} @ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+        print(line, flush=True)
+        try:
+            with open(self._log_path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+        try:
+            self.main_thread.main_software_thread_log_message(level, text)
+        except Exception:
+            pass
+
+    def _report(self, late_s, pre, now):
+        dt = max(now["t"] - pre["t"], 0.001)
+        d = [b - a for a, b in zip(pre["cpu"], now["cpu"])]
+        tot = sum(d) or 1
+        pc = lambda *idx: 100.0 * sum(d[i] for i in idx) / tot
+        cpu_txt = (f"CPU user {pc(0, 1):.0f}% sys {pc(2, 5, 6):.0f}% IOWAIT {pc(4):.0f}% "
+                   f"steal {pc(7):.0f}% idle {pc(3):.0f}%")
+        swap_in = now["vm"].get("pswpin", 0) - pre["vm"].get("pswpin", 0)
+        swap_out = now["vm"].get("pswpout", 0) - pre["vm"].get("pswpout", 0)
+        majf = now["vm"].get("pgmajfault", 0) - pre["vm"].get("pgmajfault", 0)
+        mem = {}
+        for line in self._read("/proc/meminfo").splitlines():
+            k, _, v = line.partition(":")
+            if k in ("MemAvailable", "MemTotal", "SwapTotal", "SwapFree"):
+                mem[k] = int(v.split()[0]) // 1024
+        swap_used = mem.get("SwapTotal", 0) - mem.get("SwapFree", 0)
+        agg = {}
+        for pid, (comm, ticks) in now["procs"].items():
+            before = pre["procs"].get(pid)
+            if before and before[1] <= ticks:
+                agg[comm] = agg.get(comm, 0) + (ticks - before[1])
+        top = sorted(agg.items(), key=lambda kv: -kv[1])[:4]
+        top_txt = ", ".join(f"{c} {100.0 * t / self._hz / dt:.0f}%" for c, t in top if t > 0) or "n/d"
+        temp = self._read("/sys/class/thermal/thermal_zone0/temp").strip()
+        temp_txt = f"{int(temp) / 1000:.0f}°C" if temp.isdigit() else "n/d"
+        load = self._read("/proc/loadavg").split()[:3]
+        self._log("WARNING",
+                  f"BLOCCO DI SISTEMA: il programma è rimasto fermo ~{late_s * 1000:.0f} ms | {cpu_txt} | "
+                  f"swap in/out {swap_in}/{swap_out} pag, page-fault maggiori {majf}, swap usata {swap_used} MB, "
+                  f"RAM disponibile {mem.get('MemAvailable', 0)}/{mem.get('MemTotal', 0)} MB | "
+                  f"load {'/'.join(load)} | pressione PSI cpu {self._psi('cpu')} io {self._psi('io')} mem {self._psi('memory')} | "
+                  f"temp {temp_txt} | alimentazione/throttling {self._throttled()} | processi più attivi: {top_txt}")
+
+    def _check_serial_thread(self, now_t):
+        import traceback
+        st = getattr(self.main_thread, "serial_thread", None)
+        if st is None or not getattr(st, "running", False) or getattr(st, "serial_port", None) is None:
+            return
+        last = getattr(st, "_last_loop_t", None)
+        if last is None:
+            return
+        age = now_t - last
+        if age > self.SERIAL_STALE_S and (now_t - self._last_dump_t) > 20:
+            self._last_dump_t = now_t
+            frame = sys._current_frames().get(st.ident)
+            stack = "".join(traceback.format_stack(frame)[-5:]) if frame else "n/d"
+            self._log("WARNING", f"THREAD SERIALE FERMO da {age * 1000:.0f} ms mentre il resto del programma gira. "
+                                 f"Sta aspettando qui:\n{stack}")
+
+    def run(self):
+        pre = self._snapshot()
+        next_snap = time.monotonic() + 1.0
+        while True:
+            t0 = time.monotonic()
+            time.sleep(self.TICK_S)
+            now_t = time.monotonic()
+            late = now_t - t0 - self.TICK_S
+            if late > self.LATE_S:
+                self._report(late, pre, self._snapshot())
+                pre = self._snapshot()
+                next_snap = time.monotonic() + 1.0
+                continue
+            self._check_serial_thread(now_t)
+            if now_t >= next_snap:
+                pre = self._snapshot()
+                next_snap = now_t + 1.0
+
+
 if __name__ == "__main__":
     main_software_thread = MainSoftwareThread()
 
@@ -4006,7 +4173,12 @@ if __name__ == "__main__":
                 # Per rivederli (debug): commentare la riga stderr.
                 args.append('--disable-gpu')
                 popen_kwargs['stderr'] = subprocess.DEVNULL
-            subprocess.Popen(args + [url], **popen_kwargs)
+            cmd = args + [url]
+            if _is_raspberry_pi() and shutil.which('nice'):
+                # priorità bassa a Chromium (e ai suoi processi figli): il controllo
+                # dell'incubatrice deve avere la CPU prima del browser
+                cmd = ['nice', '-n', '10'] + cmd
+            subprocess.Popen(cmd, **popen_kwargs)
         else:
             # Fallback: use the system default browser (works on Windows, Linux, macOS)
             webbrowser.open(url)
@@ -4015,6 +4187,8 @@ if __name__ == "__main__":
     browser_thread.start()
 
     main_software_thread.start()
+    if sys.platform.startswith("linux"):
+        StallMonitor(main_software_thread).start()
 
     print("Incubator web server started → http://localhost:5000")
     print("Da un altro PC in rete: http://<ip-di-questa-macchina>:5000")
