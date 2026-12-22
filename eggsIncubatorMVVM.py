@@ -208,18 +208,65 @@ def open_with_retry(file_path, mode, **kwargs):
     raise last_error
 
 
+# Scritture su file ASINCRONE. Prima ogni riga di log/CSV veniva scritta con open() nel thread
+# che la produceva (anche il thread di lettura seriale, a ogni frame): sulla scheda SD del
+# Raspberry un open() può restare bloccato per secondi (es. mentre Chromium scrive molto sul
+# disco), il thread seriale non leggeva più, il buffer si riempiva e si perdevano frame, fino
+# a far scattare il failsafe di perdita comunicazione del firmware. Ora i thread mettono il
+# testo in una coda e un thread dedicato scrive: l'eventuale attesa del disco ricade solo su di lui.
+_file_write_queue = queue.Queue(maxsize=20000)
+_file_writer_lock = threading.Lock()
+_file_writer_thread = None
+
+
+def _file_writer_loop():
+    while True:
+        batch = [_file_write_queue.get()]
+        try:
+            while len(batch) < 500:
+                batch.append(_file_write_queue.get_nowait())
+        except queue.Empty:
+            pass
+        grouped = {}
+        for path, text, encoding in batch:
+            grouped.setdefault((path, encoding), []).append(text)   # un solo open() per file e per giro
+        for (path, encoding), texts in grouped.items():
+            try:
+                with open_with_retry(path, 'a', encoding=encoding) as file:
+                    file.write(''.join(texts))
+            except Exception as e:
+                # solo terminale: se il file di log non è scrivibile non ha senso loggare su file
+                print(f"[LOG-FAIL] Impossibile scrivere su {path}: {e}")
+        for _ in batch:
+            _file_write_queue.task_done()
+
+
+def flush_file_writes(timeout_s=3.0):
+    """Attende (al massimo timeout_s) che la coda di scrittura si svuoti. Chiamata all'uscita."""
+    end = time.monotonic() + timeout_s
+    while _file_write_queue.unfinished_tasks and time.monotonic() < end:
+        time.sleep(0.05)
+
+
 def append_text_safe(file_path, text, encoding='utf-8'):
     """
-    Appende testo a un file senza mai propagare eccezioni: il logging non deve
-    poter uccidere il thread che lo chiama. Ritorna True se ha scritto.
+    Appende testo a un file senza mai propagare eccezioni e SENZA aspettare il disco:
+    il testo va in coda e lo scrive un thread dedicato (vedi sopra). Ritorna True se
+    accodato.
     """
+    global _file_writer_thread
+    if _file_writer_thread is None:
+        with _file_writer_lock:
+            if _file_writer_thread is None:
+                _file_writer_thread = threading.Thread(target=_file_writer_loop, name="FileWriter", daemon=True)
+                _file_writer_thread.start()
+                import atexit
+                atexit.register(flush_file_writes)
     try:
-        with open_with_retry(file_path, 'a', encoding=encoding) as file:
-            file.write(text)
+        _file_write_queue.put_nowait((file_path, text, encoding))
         return True
-    except Exception as e:
-        # solo terminale: se il file di log non è scrivibile non ha senso loggare su file
-        print(f"[LOG-FAIL] Impossibile scrivere su {file_path}: {e}")
+    except queue.Full:
+        print(f"[LOG-FAIL] Coda di scrittura piena, scartato testo per {file_path}")
         return False
 
 # ---------------------------------------------------------------------------
@@ -404,6 +451,7 @@ def api_csv_data():
 class SerialThread(threading.Thread):
     data_received = Signal(list)
     board_reset_detected = Signal()  # Arduino ripartito: vedi tag BOOT
+    comms_loss_detected = Signal(dict)  # il firmware ha segnalato una perdita di comunicazione (tag CLOSS/CLDUR)
 
     def __init__(self, port = portSetup, baudrate = baudrateSetup):
         super().__init__()
@@ -425,6 +473,8 @@ class SerialThread(threading.Thread):
         self.board_uptime_ms = None
         self.heater_interlock_active = False   # tag HINT: interblocco riscaldatore-ventola del firmware
         self.water_interlock_active = False    # tag WINT: interblocco umidificatore-livello acqua del firmware
+        self.comms_loss_count_seen = None      # tag CLOSS: ultimo contatore visto (None = ancora nessun frame)
+        self.comms_loss_last_ms = 0            # tag CLDUR: durata dell'ultima perdita
         # Diagnostica lato PC dei "buchi" fra frame: quanto è durata al massimo
         # l'elaborazione di un frame (emit sincrono nel thread di lettura) e la
         # massima pausa fra due giri del ciclo di lettura, dall'ultimo frame UPT.
@@ -697,6 +747,26 @@ class SerialThread(threading.Thread):
                                 'INFO', "Interblocco riscaldatore-ventola rientrato.")
                     continue
 
+                if info_name == "CLDUR":
+                    serial_thread_instance.comms_loss_last_ms = int(float(info_value))
+                    continue
+
+                if info_name == "CLOSS":
+                    # Contatore delle perdite di comunicazione tenuto dal firmware. Il primo
+                    # valore visto (o un valore più basso dopo un reset della scheda) fa solo
+                    # da riferimento: si segnala solo quando il contatore sale.
+                    count = int(float(info_value))
+                    seen = serial_thread_instance.comms_loss_count_seen
+                    if seen is None or count < seen:
+                        serial_thread_instance.comms_loss_count_seen = count
+                    elif count > seen:
+                        serial_thread_instance.comms_loss_count_seen = count
+                        serial_thread_instance.comms_loss_detected.emit({
+                            'count': count - seen,
+                            'duration_ms': serial_thread_instance.comms_loss_last_ms,
+                        })
+                    continue
+
                 if info_name == "WINT":
                     active = int(float(info_value)) == 1
                     if active != serial_thread_instance.water_interlock_active:
@@ -831,6 +901,7 @@ class MainSoftwareThread(threading.Thread):
         self.serial_thread = SerialThread()
         self.serial_thread.data_received.connect(self.process_serial_data)
         self.serial_thread.board_reset_detected.connect(self.handle_board_reset)
+        self.serial_thread.comms_loss_detected.connect(self.handle_comms_loss)
         self.current_data = []  # Holds the most recent data received from SerialThread
         
         self._last_today = date.today()
@@ -1298,6 +1369,24 @@ class MainSoftwareThread(threading.Thread):
             'signal_type': signal_type,
             'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
         })
+
+    def handle_comms_loss(self, info):
+        """
+        Il firmware ha messo la macchina in sicurezza perché Python non gli scriveva più
+        (luce rossa, uscite e ventole spente) ed è poi ripartito da solo. Python non lo sa
+        mentre succede, e a collegamento ripristinato la torretta torna verde: questo
+        messaggio lascia traccia in Machine Messages. Non si invia SIG01: la torretta è già
+        tornata a posto, qui si scrive solo il messaggio.
+        """
+        n = info.get('count', 1)
+        dur_s = info.get('duration_ms', 0) / 1000.0
+        since = datetime.fromtimestamp(time.time() - dur_s).strftime('%H:%M:%S')
+        testo = (f"Comunicazione Raspberry-Arduino persa per circa {dur_s:.1f} s (dalle {since})"
+                 + (f", {n} volte" if n > 1 else "")
+                 + ": la scheda è andata in sicurezza (luce rossa, uscite e ventole spente) ed è poi "
+                   "ripartita. Possibile blocco temporaneo del Raspberry.")
+        self.main_software_thread_log_message('ALARM', testo)
+        self._emit_machine_message(MACHINE_SIGNAL_ALARM, testo)
 
     def handle_board_reset(self):
         """
@@ -4042,7 +4131,7 @@ class StallMonitor(threading.Thread):
         except OSError:
             pass
         try:
-            self.main_thread.main_software_thread_log_message(level, text)
+            self.main_thread.main_software_thread_log_message(level, text, True)   # già stampato sopra
         except Exception:
             pass
 

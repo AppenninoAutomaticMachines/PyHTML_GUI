@@ -135,6 +135,18 @@ bool serial_communication_is_ok = false;
    caso di avvio senza RPi collegato, non solo la perdita di un collegamento già attivo.
 */
 bool commsLossAlarmActive = false;
+/*
+   Registro delle perdite di comunicazione, riportato a Python nei frame (CLOSS, CLDUR)
+   perché possa scriverle fra i Machine Messages: durante la perdita Python non può essere
+   avvisato, e a collegamento ripristinato la torretta torna verde da sola.
+   Si conta solo se Python era già stato sentito almeno una volta (pythonEverAlive): il
+   silenzio dei primi secondi dopo l'avvio, prima del primo ALIVE, non è una perdita.
+   Contatore e durata si aggiornano insieme, al primo ALIVE dopo la perdita.
+*/
+bool pythonEverAlive = false;
+unsigned long commsLossSilenceStartMs = 0;
+unsigned int commsLossCount = 0;
+unsigned long commsLossLastDurationMs = 0;
 
 
 /* TEMPERATURES SECTION */
@@ -620,6 +632,11 @@ void loop() {
       if (splitCommand(receivedCommands[j], tag, sizeof(tag), value, sizeof(value), uid, sizeof(uid))) {
         if (strcmp(tag, "ALIVE") == 0) {
           last_serial_alive_time = millis();
+          if (commsLossAlarmActive && pythonEverAlive) {
+            commsLossLastDurationMs = millis() - commsLossSilenceStartMs;
+            commsLossCount++;
+          }
+          pythonEverAlive = true;
           if (commsLossAlarmActive) {
             // Primo ALIVE dopo un periodo di silenzio (incluso il caso "mai sentito
             // Python dall'avvio"): la torretta era stata forzata in SIG_ALARM in
@@ -776,6 +793,7 @@ void loop() {
         // macchina va in allarme in autonomia, senza aspettare un SIG01 da Python
         // che qui non può più arrivare.
         commsLossAlarmActive = true;
+        commsLossSilenceStartMs = last_serial_alive_time;   // da quando Python taceva
         setMachineSignal(SIG_ALARM);
       }
       serial_communication_is_ok = false;
@@ -1228,6 +1246,8 @@ void loop() {
     */
     queueOutgoing("<UPT,%lu>", millis());
     queueOutgoing("<MEM,%d>", freeRam());
+    queueOutgoing("<CLDUR,%lu>", commsLossLastDurationMs);        // durata (ms) dell'ultima perdita di comunicazione
+    queueOutgoing("<CLOSS,%u>", commsLossCount);                  // quante perdite di comunicazione dall'avvio
     queueOutgoing("<HINT,%d>", heaterInterlockTripped ? 1 : 0);   // 1 = interblocco riscaldatore-ventola intervenuto
     queueOutgoing("<WINT,%d>", waterInterlockTripped ? 1 : 0);    // 1 = interblocco umidificatore-livello acqua intervenuto
 
