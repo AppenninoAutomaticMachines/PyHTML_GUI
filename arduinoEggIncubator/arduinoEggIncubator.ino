@@ -9,6 +9,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <math.h>
+#include <stdint.h>
 
 /* ============================================================================
    PROTEZIONE SUI PIN NON ESISTENTI SULLA SCHEDA IN USO
@@ -68,7 +70,9 @@ inline void safeAnalogWrite(uint8_t pin, int val) {
 #endif
 
 /* General CONSTANTS */
+#ifndef SIMULATION
 #define SIMULATION false  // Set to 'true' to run without hardware (all sensor values are simulated)
+#endif
 #define SERIAL_PRINT_CHECK false
 #define SERIAL_SPEED 115200
 #define NUMBER_OF_TEMPERATURES_SENSORS_ON_ONE_WIRE_BUS 4 //sensori di temperatura
@@ -76,7 +80,7 @@ inline void safeAnalogWrite(uint8_t pin, int val) {
 #define ENABLE_HEATER true
 #define ENABLE_HUMIDIFIER true
 #define ENABLE_WATER_ELECTROVALVE true
-#define TEMPERATURE_PRECISION 9 // DS18B20 digital termometer provides 9-bit to 12-bit Celsius temperature measurements
+#define TEMPERATURE_PRECISION 12 // DS18B20 digital termometer provides 9-bit to 12-bit Celsius temperature measurements
 #define NUMBER_OF_MACHINE_SIGNALS 3
 #if !defined(DEVICE_DISCONNECTED)
 #define DEVICE_DISCONNECTED -127
@@ -152,7 +156,7 @@ unsigned long commsLossLastDurationMs = 0;
 /* TEMPERATURES SECTION */
 // GENERAL
 bool deviceOrderingActive = true;
-float marginFactor = 5;
+float marginFactor = 1.0;
 unsigned long startGetTemperatures;
 
 OneWire oneWire(ONE_WIRE_BUS);
@@ -193,6 +197,26 @@ const unsigned long WINDOW_MS = 10000;
 const unsigned long FAILSAFE_MS = 30000;
 
 float u_cmd = 0.0f;
+float u_latched = 0.0f;
+bool thermalLockout = true;
+const float TEMP_TRIP_C = 41.5f;
+const float TEMP_RESUME_C = 40.0f;
+const unsigned long TEMP_MAX_AGE_MS = 5000UL;
+unsigned long lastValidTempAt = 0;
+bool tempMeasured = false;
+bool heaterRelayRequest = false;
+bool humidityRequest = false;
+bool valveRequest = false;
+unsigned long lastRelayCmdMs = 0;
+unsigned long lastHumCmdMs = 0;
+unsigned long lastValveCmdMs = 0;
+const unsigned long STATE_COMMAND_LEASE_MS = 90000UL;
+unsigned long lastDhtRead = 0;
+unsigned long lastTelemetry = 0;
+const unsigned long TELEMETRY_MS = 1000UL;
+const unsigned long TEMP_SAMPLE_MS = 1000UL;
+unsigned long maxLoopGapUs = 0;
+unsigned long lastLoopUs = 0;
 unsigned long windowStart = 0;
 unsigned long lastCmdMs = 0;
 /* END HEATER SECTION */
@@ -250,6 +274,10 @@ typedef enum {
 
 MotorState current_DC_motorState_1 = STOPPED_STATUS;
 MotorState current_DC_motorState_2 = STOPPED_STATUS;
+const unsigned long MOTOR_MAX_RUN_MS = 120000UL;
+unsigned long motorStartedAt = 0;
+bool motorFault = false;
+bool homingDone = false;
 
 bool motor_moveCCW_automatic_var = false;
 bool motor_moveCW_automatic_var = false;
@@ -284,7 +312,20 @@ int32_t calibration_offset = 39679;
 float calibration_scale = 421.390777f;
 float waterWeight;
 
-const unsigned long waterWeight_timeInterval = 10000;
+// Acquisition at rest: 60 s; faster only while filling to avoid overflow.
+const unsigned long waterWeight_timeInterval = 60000UL;
+const unsigned long WATER_FILL_SAMPLE_MS = 5000UL;
+const unsigned long WATER_MAX_AGE_MS = 75000UL;
+const unsigned long WATER_FILL_MAX_AGE_MS = 12000UL;
+const unsigned long WATER_SAMPLE_TIMEOUT_MS = 3000UL;
+const unsigned long WATER_MAX_FILL_MS = 15UL * 60UL * 1000UL;
+float water_max_g = 4000.0f;
+bool waterFillFault = false;
+unsigned long waterFillStart = 0;
+bool waterSampling = false;
+unsigned long waterSampleStart = 0;
+float waterSampleSum = 0;
+uint8_t waterSampleCount = 0;
 unsigned long last_waterWeight_measurementTime;
 
 float waterWeight_saturated = 5000.0;
@@ -303,6 +344,7 @@ float waterWeight_saturated = 5000.0;
 #define WATER_RESUME_MARGIN_G  100.0f
 float waterWeightMeasured = 0.0f;
 bool  waterWeightMeasuredValid = false;
+unsigned long waterWeightValidAt = 0;
 float water_min_g = WATER_MIN_DEFAULT_G;
 bool  waterLockout = true;             // true = umidificatore vietato
 bool  waterInterlockTripped = false;   // true = un comando/uscita dell'umidificatore è stato bloccato
@@ -395,7 +437,7 @@ MachineSignal lastCommandedMachineSignal = SIG_NORMAL;
    classico effetto di un blocco di heap riciclato senza essere riscritto per
    intero. Con buffer char a dimensione fissa non c'è più heap da frammentare.
 */
-#define MAX_NUMBER_OF_COMMANDS_TO_BOARD 20
+#define MAX_NUMBER_OF_COMMANDS_TO_BOARD 36
 #define OUTGOING_ITEM_LEN 24   // un token "<TAG,valore>" in uscita, incluso il terminatore
 #define INCOMING_CMD_LEN  32   // il contenuto fra < e > di un comando in ingresso
 #define TAG_LEN   10
@@ -409,7 +451,16 @@ byte listofDataToSend_numberOfData = 0;
 
 char fbuffChar[16];   // scratch per dtostrf(), prima di comporre il token con queueOutgoing()
 
-char receivedCommands[MAX_NUMBER_OF_COMMANDS_TO_BOARD][INCOMING_CMD_LEN];
+// CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF), over payload only.
+// Frame: @<TAG,value,UID>*HHHH#; heartbeat has 2 fields.
+char rxFrame[80];
+uint8_t rxLen = 0;
+bool rxActive = false;
+unsigned long rxLastByte = 0;
+unsigned long crcErrors = 0;
+char lastAckUid[UID_LEN] = "";
+char lastAckTag[TAG_LEN] = "";
+char lastAckValue[VALUE_LEN] = "";
 
 unsigned long last_cycle_time, cycle_time;
 
@@ -433,7 +484,20 @@ static unsigned long _sim_last_upd = 0UL;
 int  freeRam();
 void byteToHex(uint8_t byteValue, char *hexValue);
 void addressToCharArray(DeviceAddress deviceAddress, char *charArray);
-int  readFromBoard();
+void readSerialFrames();
+void processCommand(char *payload);
+void sendFrame(const char *payload);
+void sendTelemetry();
+uint16_t crc16Update(uint16_t crc, uint8_t c);
+void stopMotion();
+void startMotion(bool cw);
+void serviceMotion();
+void serviceWater();
+void updateThermalSafety();
+void serviceOutputs();
+void serviceCommunication();
+bool parseNumber(const char *s, float &value);
+bool parseBool(const char *s, bool &value);
 bool computePatternState(LightPattern pattern, unsigned long elapsed);
 void updateSignalOutput(SignalOutput &out);
 void setMachineSignal(MachineSignal sig);
@@ -540,13 +604,19 @@ void setup() {
   scale.set_scale(calibration_scale);
 
   sensors.begin();
-  numberOfDevices = sensors.getDeviceCount();
+  numberOfDevices = min((int)sensors.getDeviceCount(), NUMBER_OF_TEMPERATURES_SENSORS_ON_ONE_WIRE_BUS);
+  sensors.setResolution(TEMPERATURE_PRECISION);
+  for (uint8_t i=0; i<4; ++i) temperatures[i] = NAN;
+  temperature_externalTemperatureSensor = NAN;
+  humidity_fromDHT22 = NAN;
+  temp_fromDHT22 = NAN;
 
   sensors.setWaitForConversion(false);
   sensors.requestTemperatures();
 
   if (ENABLE_EXTERNAL_TEMPERATURE_READING){
     externalTemperatureSensor.begin();
+    externalTemperatureSensor.setResolution(TEMPERATURE_PRECISION);
     externalTemperatureSensor.setWaitForConversion(false);
     externalTemperatureSensor.requestTemperatures();
   }
@@ -580,7 +650,8 @@ void setup() {
     }
   }
 
-  if(!deviceOrderingActive){
+  if(!deviceOrderingActive || numberOfDevices != 4){
+    memset(Thermometer, 0, sizeof(Thermometer));
     for(uint8_t index = 0; index < numberOfDevices; index++){
       sensors.getAddress(Thermometer[index], index);
       deviceDisconnected[index] = 0;
@@ -599,7 +670,9 @@ void setup() {
 
   dht.begin();
   last_waterWeight_measurementTime = millis();
-  waterWeight = waterWeight_saturated;
+  waterWeight = NAN;
+  // First acquisition immediately after setup; no power cycling of HX711.
+  last_waterWeight_measurementTime = millis() - waterWeight_timeInterval;
 #endif // SIMULATION
 
   last_serial_alive_time = millis();
@@ -616,685 +689,394 @@ void setup() {
      ripristina mai. Va stampato fuori dalla guardia serial_communication_is_ok,
      che a questo punto è ancora false.
   */
-  Serial.print('@');
-  Serial.print("<BOOT, 1>");
-  Serial.println('#');
+  sendFrame("<BOOT,1>");
 }
 
+// ---- Control loop: no wait for incoming bytes or HX711 sample conversion. ----
 void loop() {
-  // RECEIVING FROM RPI
-  if(Serial.available() > 0){
-    int numberOfCommandsFromBoard = readFromBoard();
-    last_serial_alive_time = millis();
-    char pendingACK[ACK_LEN] = "";
-    for (byte j = 0; j < numberOfCommandsFromBoard; j++) {
-      char tag[TAG_LEN], value[VALUE_LEN], uid[UID_LEN];
-      if (splitCommand(receivedCommands[j], tag, sizeof(tag), value, sizeof(value), uid, sizeof(uid))) {
-        if (strcmp(tag, "ALIVE") == 0) {
-          last_serial_alive_time = millis();
-          if (commsLossAlarmActive && pythonEverAlive) {
-            commsLossLastDurationMs = millis() - commsLossSilenceStartMs;
-            commsLossCount++;
-          }
-          pythonEverAlive = true;
-          if (commsLossAlarmActive) {
-            // Primo ALIVE dopo un periodo di silenzio (incluso il caso "mai sentito
-            // Python dall'avvio"): la torretta era stata forzata in SIG_ALARM in
-            // autonomia, ora si riallinea a Python.
-            commsLossAlarmActive = false;
-            setMachineSignal(lastCommandedMachineSignal);
-            // Il failsafe aveva spento le ventole: si riportano all'ultimo valore chiesto
-            // da Python (Python non lo rinvia da solo: il collegamento non è un reset).
-            fan_speed_cmd = fan_speed_last_cmd;
-            analogWrite(FAN_PWM_PIN, (int)(fan_speed_cmd * 255.0f + 0.5f));
-          }
-          if (strcmp(value, "True") == 0) {
-            alive_bit = true;
-            serial_communication_is_ok = true;
-          } else if (strcmp(value, "False") == 0) {
-            alive_bit = false;
-            serial_communication_is_ok = true;
-          }
-        }
-
-        if (strcmp(tag, "HTR01") == 0) {
-          if (strcmp(value, "True") == 0) {
-            if (fanAllowsHeater()) {
-              digitalWrite(HEATER_PIN, HIGH);
-            } else {
-              // Interblocco: ventole sotto soglia, il comando non viene eseguito.
-              digitalWrite(HEATER_PIN, LOW);
-              heaterInterlockTripped = true;
-            }
-          } else if (strcmp(value, "False") == 0) {
-            digitalWrite(HEATER_PIN, LOW);
-          }
-          if(strlen(uid) > 0){
-              snprintf(pendingACK, sizeof(pendingACK), "<%s, %s, %s>", tag, value, uid);
-          }
-        }
-
-        if (strcmp(tag, "HUMER01") == 0) {
-          if (strcmp(value, "True") == 0) {
-            if (waterAllowsHumidifier()) {
-              digitalWrite(HUMIDIFIER_PIN, HIGH);
-            } else {
-              // Interblocco: acqua sotto il minimo, pompa ferma.
-              digitalWrite(HUMIDIFIER_PIN, LOW);
-              waterInterlockTripped = true;
-            }
-          } else if (strcmp(value, "False") == 0) {
-            digitalWrite(HUMIDIFIER_PIN, LOW);
-          }
-          if(strlen(uid) > 0){
-              snprintf(pendingACK, sizeof(pendingACK), "<%s, %s, %s>", tag, value, uid);
-          }
-        }
-
-        if (strcmp(tag, "STPR01") == 0) {
-          if (strcmp(value, "MCCW") == 0) {
-            motor_moveCCW_automatic_var = true;
-            if (DC_MOTOR_ACTIVATED)
-            motor_moveCCW_cmd = true;
-          } else if (strcmp(value, "MCW") == 0) {
-            motor_moveCW_automatic_var = true;
-            motor_moveCW_cmd = true;
-          } else if (strcmp(value, "STOP") == 0) {
-            motor_stop_automatic_var = true;
-            motor_stop_cmd = true;
-          }
-          if(strlen(uid) > 0){
-              snprintf(pendingACK, sizeof(pendingACK), "<%s, %s, %s>", tag, value, uid);
-          }
-        }
-
-        if (strcmp(tag, "ELV01") == 0) {
-          if (strcmp(value, "True") == 0) {
-            digitalWrite(WATER_ELECTROVALVE_PIN, HIGH);
-          } else if (strcmp(value, "False") == 0) {
-            digitalWrite(WATER_ELECTROVALVE_PIN, LOW);
-          }
-          if(strlen(uid) > 0){
-              snprintf(pendingACK, sizeof(pendingACK), "<%s, %s, %s>", tag, value, uid);
-          }
-        }
-
-        if (strcmp(tag, "PWM01") == 0) {
-          float u = atof(value);
-          if (u < 0.0f) u = 0.0f;
-          if (u > 1.0f) u = 1.0f;
-          if (u > 0.0f && !fanAllowsHeater()) {
-            u = 0.0f;                       // interblocco ventola: duty riscaldatore rifiutato
-            heaterInterlockTripped = true;
-          }
-          u_cmd = u;
-          lastCmdMs = millis();   // alimenta il failsafe della sezione HEATER
-          if(strlen(uid) > 0){
-              snprintf(pendingACK, sizeof(pendingACK), "<%s, %s, %s>", tag, value, uid);
-          }
-        }
-
-        if (strcmp(tag, "FAN01") == 0) {
-          float f = atof(value);
-          if (f < 0.0f) f = 0.0f;
-          if (f > 1.0f) f = 1.0f;
-          fan_speed_cmd = f;
-          fan_speed_last_cmd = f;
-          analogWrite(FAN_PWM_PIN, (int)(fan_speed_cmd * 255.0f + 0.5f));
-          if(strlen(uid) > 0){
-              snprintf(pendingACK, sizeof(pendingACK), "<%s, %s, %s>", tag, value, uid);
-          }
-        }
-
-        if (strcmp(tag, "WMIN01") == 0) {
-          // livello minimo dell'acqua in grammi (Python lo rinvia periodicamente)
-          float g = atof(value);
-          if (g < 0.0f) g = 0.0f;
-          if (g > 10000.0f) g = 10000.0f;
-          water_min_g = g;
-          if(strlen(uid) > 0){
-              snprintf(pendingACK, sizeof(pendingACK), "<%s, %s, %s>", tag, value, uid);
-          }
-        }
-
-        if (strcmp(tag, "SIG01") == 0) {
-          if (strcmp(value, "NORMAL") == 0) {
-            lastCommandedMachineSignal = SIG_NORMAL;
-            setMachineSignal(SIG_NORMAL);
-          } else if (strcmp(value, "WARNING") == 0) {
-            lastCommandedMachineSignal = SIG_WARNING;
-            setMachineSignal(SIG_WARNING);
-          } else if (strcmp(value, "ALARM") == 0) {
-            lastCommandedMachineSignal = SIG_ALARM;
-            setMachineSignal(SIG_ALARM);
-          }
-          if(strlen(uid) > 0){
-              snprintf(pendingACK, sizeof(pendingACK), "<%s, %s, %s>", tag, value, uid);
-          }
-        }
-      }
-      else{
-        continue;
-      }
-    }
-    if(pendingACK[0] != '\0'){
-        Serial.print('@');
-        Serial.print(pendingACK);
-        Serial.println('#');
-        pendingACK[0] = '\0';
-        delay(1);
-    }
+  unsigned long nowUs = micros();
+  if (lastLoopUs) {
+    unsigned long gap = nowUs - lastLoopUs;
+    if (gap > maxLoopGapUs) maxLoopGapUs = gap;
   }
-  else{
-    if(millis() - last_serial_alive_time > serial_alive_timeout_ms){
-      if (!commsLossAlarmActive) {
-        // Silenzio seriale prolungato (sia perché il collegamento con Python si è
-        // interrotto, sia perché non è mai arrivato il primo ALIVE dall'avvio): la
-        // macchina va in allarme in autonomia, senza aspettare un SIG01 da Python
-        // che qui non può più arrivare.
-        commsLossAlarmActive = true;
-        commsLossSilenceStartMs = last_serial_alive_time;   // da quando Python taceva
-        setMachineSignal(SIG_ALARM);
-      }
-      serial_communication_is_ok = false;
-      eggsTurnerStepperMotor.stopMotor();
-      digitalWrite(HEATER_PIN, LOW);
-      digitalWrite(HUMIDIFIER_PIN, LOW);
-      digitalWrite(WATER_ELECTROVALVE_PIN, LOW);
-      analogWrite(HEATER_PWM_PIN, 0);
-      u_cmd = 0.0f;   // altrimenti il duty del riscaldatore continuava fino a FAILSAFE_MS (30 s)
-      analogWrite(FAN_PWM_PIN, 0);
-      fan_speed_cmd = 0.0f;
-    }
-  }
+  lastLoopUs = nowUs;
+  serviceCommunication();
+  readSerialFrames();
+  serviceCommunication();
 
-  /* TEMPERATURES SECTION */
 #if SIMULATION
   if (millis() - _sim_last_upd >= SIM_SENSOR_MS) {
-    sim_generateSensors();   // updates temperatures[], humidity_fromDHT22, temp_fromDHT22,
-                             //            temperature_externalTemperatureSensor, waterWeight
+    sim_generateSensors();
     gotTemperatures = true;
     _sim_last_upd = millis();
+    waterWeightMeasured = waterWeight;
+    waterWeightMeasuredValid = true;
+    waterWeightValidAt = millis();
   }
-#else
-  if(millis() - lastTempRequest >= (conversionTime_DS18B20_sensors * marginFactor)){
-    startGetTemperatures = millis();
-    if (SERIAL_PRINT_CHECK){
-      Serial.print("Time passed btw two T readings: ");
-      Serial.print(millis()-lastTempRequest);
-    }
-    for(uint8_t index = 0; index < numberOfDevices; index++){
-      temperatures[index] = sensors.getTempC(Thermometer[index]);
-
-      if(temperatures[index] <= DEVICE_DISCONNECTED){
-        deviceDisconnected[index] ++;
-      }
-      if(temperatures[index] >= DEVICE_ERROR){
-        deviceError[index] ++;
-      }
-    }
-
-    gotTemperatures = true;
-    sensors.requestTemperatures();
-
-    if (ENABLE_EXTERNAL_TEMPERATURE_READING){
-      temperature_externalTemperatureSensor = externalTemperatureSensor.getTempC(externalTemperatureSensor_address);
-      if(temperature_externalTemperatureSensor <= DEVICE_DISCONNECTED){
-        deviceDisconnected_externalTemperatureSensor ++;
-      }
-      if(temperature_externalTemperatureSensor >= DEVICE_ERROR){
-        deviceError_externalTemperatureSensor ++;
-      }
-      externalTemperatureSensor.requestTemperatures();
-    }
-
-    lastTempRequest = millis();
-
-    if (SERIAL_PRINT_CHECK){
-      Serial.print(" Time needed to read temperatures: ");
-      Serial.println(lastTempRequest - startGetTemperatures);
-    }
-  }
-#endif
-  /* END TEMPERATURES SECTION */
-
-  /* HEATER SECTION */
-  unsigned long now = millis();
-
-  /*
-     Failsafe: se il PC smette di aggiornare il duty (crash, cavo staccato, thread
-     bloccato) il riscaldatore non deve restare acceso con l'ultimo valore ricevuto.
-     Il PC rinvia PWM01 ogni 5 s anche a valore invariato, quindi FAILSAFE_MS = 30 s
-     è un margine ampio: scatta solo se la comunicazione è davvero interrotta.
-  */
-  if (now - lastCmdMs > FAILSAFE_MS) {
-    u_cmd = 0.0f;
-  }
-
-  /* Interblocco ventola: applicato qui, a monte dell'uscita, a ogni giro di loop().
-     Se le ventole non sono sopra soglia il riscaldatore viene tenuto spento comunque
-     sia arrivato il comando o qualunque cosa sia successa dopo (es. ventola abbassata
-     mentre il riscaldatore era già acceso). */
-  if (!fanAllowsHeater()) {
-    if (u_cmd > 0.0f) {
-      u_cmd = 0.0f;
-      heaterInterlockTripped = true;
-    }
-    if (digitalRead(HEATER_PIN)) {
-      heaterInterlockTripped = true;
-    }
-    digitalWrite(HEATER_PIN, LOW);
-  } else {
-    heaterInterlockTripped = false;
-  }
-
-  if (now - windowStart >= WINDOW_MS) {
-    windowStart = now;
-  }
-  unsigned long onTime = (unsigned long)(u_cmd * WINDOW_MS);
-  bool heaterOn = ((now - windowStart) < onTime);
-  digitalWrite(HEATER_PWM_PIN, heaterOn ? HIGH : LOW);
-
-
-  /* HX 711 WATER WEIGHT MEASUREMENT - LOAD CELL */
-  /* In simulation, waterWeight is updated by sim_generateSensors() every SIM_SENSOR_MS */
-#if !SIMULATION
-  if (stepperIsMoving && (!DC_MOTOR_ACTIVATED)){
-    waterWeight = waterWeight_saturated;
-  }
-  else{
-    if ((millis() - last_waterWeight_measurementTime) >= waterWeight_timeInterval){
-      if (gotTemperatures){
-        scale.power_up();
-        waterWeight = scale.get_units(5);
-        waterWeight = round(waterWeight * 10.0) / 10.0;
-        waterWeightMeasured = waterWeight;      // misura reale, per l'interblocco umidificatore
-        waterWeightMeasuredValid = true;
-        scale.power_down();
-        last_waterWeight_measurementTime = millis();
-      }
-    }
-  }
-#endif
-
-  /* Interblocco umidificatore: applicato a ogni giro, a monte dell'uscita */
-  updateWaterLockout();
-  if (!waterAllowsHumidifier()) {
-    if (digitalRead(HUMIDIFIER_PIN)) {
-      waterInterlockTripped = true;
-    }
-    digitalWrite(HUMIDIFIER_PIN, LOW);
-  } else {
-    waterInterlockTripped = false;
-  }
-
-  /* DHT22 HUMIDITY SENSOR */
-  /* In simulation, humidity_fromDHT22 and temp_fromDHT22 are updated by sim_generateSensors() */
-#if !SIMULATION
-  humidity_fromDHT22 = dht.readHumidity();
-  temp_fromDHT22 = dht.readTemperature();
-#endif
-  /* END DHT22 HUMIDITY SENSOR */
-
-  /* INDUCTOR INPUT SECTION */
-#if SIMULATION
-  sim_motor_tick();  // advance motor travel timer and update virtual limit flags
+  sim_motor_tick();
 #else
   ccw_inductor_input.periodicRun();
   cw_inductor_input.periodicRun();
-#endif
-  /* END INDUCTOR INPUT SECTION */
-
-  /*
-     Notifica al PC quando un finecorsa viene raggiunto, una volta sola per
-     arrivo. Prima usava trigger::catchRisingEdge() (libreria esterna,
-     ProfiloLibrary, sorgente non disponibile in questo repo): una volta
-     raggiunto un finecorsa getCCW()/getCW() restano "true" finché non
-     riparte un movimento nella direzione opposta, e se quella libreria si
-     comportasse come un rilevamento di livello invece che di fronte,
-     riaccoderebbe <IND_CCW,1>/<IND_CW,1> a ogni giro di loop() invece che una
-     volta sola. Sintomo osservato: flusso continuo di ACK "IND_CW"/"IND_CCW"
-     pur avendo inviato un solo comando STPR01. Il confronto col valore
-     precedente qui sotto è autosufficiente, non dipende da quella libreria.
-  */
-  bool nowCCW = getCCW();
-  bool nowCW  = getCW();
-  if(nowCCW && !_prevCCWLimit){
-    queueOutgoing("<IND_CCW, 1>");
+  if (millis() - lastTempRequest >= TEMP_SAMPLE_MS) {
+    // At 12-bit a conversion is complete before the 1 s read.
+    for (uint8_t i=0; i<4; ++i) {
+      temperatures[i] = (i < numberOfDevices) ? sensors.getTempC(Thermometer[i]) : NAN;
+    }
+    temperature_externalTemperatureSensor = ENABLE_EXTERNAL_TEMPERATURE_READING
+        ? externalTemperatureSensor.getTempC(externalTemperatureSensor_address) : NAN;
+    sensors.requestTemperatures();
+    if (ENABLE_EXTERNAL_TEMPERATURE_READING) externalTemperatureSensor.requestTemperatures();
+    lastTempRequest = millis();
+    gotTemperatures = true;
   }
-  if(nowCW && !_prevCWLimit){
-    queueOutgoing("<IND_CW, 1>");
+  if (millis() - lastDhtRead >= 2500UL) {
+    lastDhtRead = millis();
+    humidity_fromDHT22 = dht.readHumidity();
+    temp_fromDHT22 = dht.readTemperature();
   }
-  _prevCCWLimit = nowCCW;
-  _prevCWLimit  = nowCW;
-
-  /* STEPPER MOTOR CONTROL SECTION */
-  if (!DC_MOTOR_ACTIVATED){
-    eggsTurnerStepperMotor.periodicRun();
-    stepperIsMoving = eggsTurnerStepperMotor.isMovingBackward() || eggsTurnerStepperMotor.isMovingForward();
-  }
-
-  switch(eggsTurnerState){
-    case 0:
-      if(serial_communication_is_ok){
-        eggsTurnerState = 1;
-      }
-      break;
-    case 1:
-      if(millis() >= 5000){
-        eggsTurnerState = 9;
-      }
-      break;
-    case 9: // ZEROING
-      if(getCCW()){
-        queueOutgoing("<IND_CCW, 1>");
-
-        if (DC_MOTOR_ACTIVATED){
-          motorStop(DC_MOTOR_1_IN1, DC_MOTOR_1_IN2);
-        }
-        else{
-          eggsTurnerStepperMotor.stopMotor();
-        }
-
-        eggsTurnerState = 20;
-      }
-      else if(getCW()){
-        queueOutgoing("<IND_CW, 1>");
-
-        if (DC_MOTOR_ACTIVATED){
-          motorStop(DC_MOTOR_1_IN1, DC_MOTOR_1_IN2);
-        }
-        else{
-          eggsTurnerStepperMotor.stopMotor();
-        }
-
-        eggsTurnerState = 20;
-      }
-      else{
-        if (DC_MOTOR_ACTIVATED){
-          motorCCW(DC_MOTOR_1_IN1, DC_MOTOR_1_IN2);
-          current_DC_motorState_1 = CCW_STATUS;
-#if SIMULATION
-          sim_startCCW();
+  serviceWater();
 #endif
-        }
-        else{
-          eggsTurnerStepperMotor.moveBackward(STEPPER_MOTOR_SPEED_DEFAULT);
-        }
-
-        eggsTurnerState = 10;
-      }
-      break;
-    case 10: // WAIT_TO_REACH_LEFT_SIDE_INDUCTOR
-      if(getCCW()){
-        if (DC_MOTOR_ACTIVATED){
-          motorStop(DC_MOTOR_1_IN1, DC_MOTOR_1_IN2);
-        }
-        else{
-          eggsTurnerStepperMotor.stopMotor();
-        }
-        eggsTurnerState = 20;
-      }
-      break;
-    case 20:
-      if(motorAutomaticControl_var){
-        if(motor_moveCCW_automatic_var){
-          if (DC_MOTOR_ACTIVATED){
-            motorCCW(DC_MOTOR_1_IN1, DC_MOTOR_1_IN2);
-            current_DC_motorState_1 = CCW_STATUS;
-#if SIMULATION
-            sim_startCCW();
-#endif
-          }
-          else{
-            eggsTurnerStepperMotor.moveBackward(STEPPER_MOTOR_SPEED_DEFAULT);
-          }
-          eggsTurnerState = 50;
-        }
-        if(motor_moveCW_automatic_var){
-          if (DC_MOTOR_ACTIVATED){
-            motorCW(DC_MOTOR_1_IN1, DC_MOTOR_1_IN2);
-            current_DC_motorState_1 = CW_STATUS;
-#if SIMULATION
-            sim_startCW();
-#endif
-          }
-          else{
-            eggsTurnerStepperMotor.moveForward(STEPPER_MOTOR_SPEED_DEFAULT);
-          }
-          eggsTurnerState = 30;
-        }
-        if(motor_stop_automatic_var){
-          if (DC_MOTOR_ACTIVATED){
-            motorStop(DC_MOTOR_1_IN1, DC_MOTOR_1_IN2);
-          }
-          else{
-            eggsTurnerStepperMotor.stopMotor();
-          }
-        }
-      }
-      else{
-        eggsTurnerState = 100;
-      }
-      break;
-    case 30: // WAIT_TO_REACH_RIGHT_SIDE_INDUCTOR
-        if(getCW()){
-          if (DC_MOTOR_ACTIVATED){
-            motorStop(DC_MOTOR_1_IN1, DC_MOTOR_1_IN2);
-          }
-          else{
-            eggsTurnerStepperMotor.stopMotor();
-          }
-          eggsTurnerState = 20;
-        }
-      break;
-    case 50: // WAIT_TO_REACH_LEFT_SIDE_INDUCTOR
-        if(getCCW()){
-          if (DC_MOTOR_ACTIVATED){
-            motorStop(DC_MOTOR_1_IN1, DC_MOTOR_1_IN2);
-          }
-          else{
-            eggsTurnerStepperMotor.stopMotor();
-          }
-          eggsTurnerState = 20;
-        }
-      break;
-    case 100:
-      motor_moveCCW_cmd_trigger.periodicRun(motor_moveCCW_cmd);
-      motor_moveCW_cmd_trigger.periodicRun(motor_moveCW_cmd);
-      motor_stop_cmd_trigger.periodicRun(motor_stop_cmd);
-
-      if(motor_moveCCW_cmd_trigger.catchRisingEdge()){
-        if(getCCW()){
-          queueOutgoing("<IND_CCW, 1>");
-        }
-        else{
-          if (DC_MOTOR_ACTIVATED){
-            motorCCW(DC_MOTOR_1_IN1, DC_MOTOR_1_IN2);
-            current_DC_motorState_1 = CCW_STATUS;
-#if SIMULATION
-            sim_startCCW();
-#endif
-          }
-          else{
-            eggsTurnerStepperMotor.moveBackward(STEPPER_MOTOR_SPEED_DEFAULT);
-          }
-        }
-      }
-      else if(motor_moveCW_cmd_trigger.catchRisingEdge()){
-        if(getCW()){
-          queueOutgoing("<IND_CW, 1>");
-        }
-        else{
-          if (DC_MOTOR_ACTIVATED){
-            motorCW(DC_MOTOR_1_IN1, DC_MOTOR_1_IN2);
-            current_DC_motorState_1 = CW_STATUS;
-#if SIMULATION
-            sim_startCW();
-#endif
-          }
-          else{
-            eggsTurnerStepperMotor.moveForward(STEPPER_MOTOR_SPEED_DEFAULT);
-          }
-        }
-      }
-      else if(motor_stop_cmd_trigger.catchRisingEdge()){
-        if (DC_MOTOR_ACTIVATED){
-            motorStop(DC_MOTOR_1_IN1, DC_MOTOR_1_IN2);
-          }
-          else{
-            eggsTurnerStepperMotor.stopMotor();
-          }
-      }
-
-      /* MECHANICAL SAFETY */
-      if(getCCW()
-          and
-          (
-            (
-              (!DC_MOTOR_ACTIVATED)
-              and
-              eggsTurnerStepperMotor.isMovingBackward()
-            )
-            or
-            (
-              DC_MOTOR_ACTIVATED
-              and
-              current_DC_motorState_1 == CCW_STATUS
-            )
-          )
-        ){
-        if (DC_MOTOR_ACTIVATED){
-          motorStop(DC_MOTOR_1_IN1, DC_MOTOR_1_IN2);
-        }
-        else{
-          eggsTurnerStepperMotor.stopMotor();
-        }
-      }
-      if(getCW()
-          and
-          (
-            (
-              (!DC_MOTOR_ACTIVATED)
-              and
-              eggsTurnerStepperMotor.isMovingForward()
-            )
-            or
-            (
-              DC_MOTOR_ACTIVATED
-              and
-              current_DC_motorState_1 == CW_STATUS
-            )
-          )
-        ){
-        if (DC_MOTOR_ACTIVATED){
-          motorStop(DC_MOTOR_1_IN1, DC_MOTOR_1_IN2);
-        }
-        else{
-          eggsTurnerStepperMotor.stopMotor();
-        }
-      }
-
-      break;
-    default:
-      break;
-  }
-  /* END STEPPER MOTOR CONTROL SECTION */
-
-  /* MACHINE SINGALING DEVICE - SECTION */
-  for (int i = 0; i < NUMBER_OF_MACHINE_SIGNALS; i++) updateSignalOutput(lightOutputs[i]);
-  updateSignalOutput(buzzerOutput);
-  /* END MACHINE SINGALING DEVICE - SECTION */
-
-
-  if(gotTemperatures){
-    dtostrf(temperatures[0], 1, 1, fbuffChar);
-    queueOutgoing("<TMP01,%s>", fbuffChar);
-
-    dtostrf(temperatures[1], 1, 1, fbuffChar);
-    queueOutgoing("<TMP02,%s>", fbuffChar);
-
-    dtostrf(temperatures[2], 1, 1, fbuffChar);
-    queueOutgoing("<TMP03,%s>", fbuffChar);
-
-    dtostrf(temperatures[3], 1, 1, fbuffChar);
-    queueOutgoing("<TMP04,%s>", fbuffChar);
-
-    dtostrf(humidity_fromDHT22, 1, 1, fbuffChar);
-    queueOutgoing("<HUM01,%s>", fbuffChar);
-
-    dtostrf(temp_fromDHT22, 1, 1, fbuffChar);
-    queueOutgoing("<HTP01,%s>", fbuffChar);
-
-    dtostrf(temperature_externalTemperatureSensor, 1, 1, fbuffChar);
-    queueOutgoing("<EXTT,%s>", fbuffChar);
-
-    dtostrf(waterWeight, 1, 1, fbuffChar);
-    queueOutgoing("<WGT01,%s>", fbuffChar);
-
-    /*
-       DIAGNOSTICA - si può togliere quando il problema dei silenzi è chiuso.
-       UPT = millis() della scheda, MEM = RAM libera. Servono a distinguere tre
-       cause che dal PC appaiono identiche (nessun dato per ~2.4 s):
-         - uptime che riparte da ~0   -> la scheda si è riavviata
-         - uptime continuo ma con un salto di ~2400 ms -> firmware bloccato
-         - uptime che avanza regolare  -> la scheda non ha mai smesso di
-                                          trasmettere: il problema è lato PC
-       MEM basso è normale su un UNO (2 KB totali): qui non indica più
-       frammentazione da String (eliminata), resta comunque utile come
-       margine generale di sicurezza.
-    */
-    queueOutgoing("<UPT,%lu>", millis());
-    queueOutgoing("<MEM,%d>", freeRam());
-    queueOutgoing("<CLDUR,%lu>", commsLossLastDurationMs);        // durata (ms) dell'ultima perdita di comunicazione
-    queueOutgoing("<CLOSS,%u>", commsLossCount);                  // quante perdite di comunicazione dall'avvio
-    queueOutgoing("<HINT,%d>", heaterInterlockTripped ? 1 : 0);   // 1 = interblocco riscaldatore-ventola intervenuto
-    queueOutgoing("<WINT,%d>", waterInterlockTripped ? 1 : 0);    // 1 = interblocco umidificatore-livello acqua intervenuto
-
+  if (gotTemperatures) {
+    updateThermalSafety();
     gotTemperatures = false;
   }
+  serviceMotion();
+  serviceOutputs();
 
-  // SENDING TO RPY
-  if(listofDataToSend_numberOfData > 0 && serial_communication_is_ok){
-    Serial.print('@');
-    for(byte i = 0; i < listofDataToSend_numberOfData; i++){
-      Serial.print(listofDataToSend[i]);
-    }
-    Serial.println('#');
+  // 1 Hz telemetry keeps the HMI fluid; asynchronous limit events are sent too.
+  if (serial_communication_is_ok && (millis() - lastTelemetry >= TELEMETRY_MS)) {
+    lastTelemetry = millis();
+    sendTelemetry();
+  } else if (serial_communication_is_ok && listofDataToSend_numberOfData > 0) {
+    sendTelemetry();
   }
-  listofDataToSend_numberOfData = 0;
-
-  if (SERIAL_PRINT_CHECK){
-    cycle_time = millis() - last_cycle_time;
-    last_cycle_time = millis();
-    if (cycle_time > 20){
-        Serial.println(cycle_time);
-    }
-  }
+  for (int i=0; i<NUMBER_OF_MACHINE_SIGNALS; ++i) updateSignalOutput(lightOutputs[i]);
+  updateSignalOutput(buzzerOutput);
   delay(1);
+}
 
-  /* reset command section */
-  motor_moveCCW_automatic_var = false;
-  motor_moveCW_automatic_var = false;
-  motor_stop_automatic_var = false;
+uint16_t crc16Update(uint16_t crc, uint8_t c) {
+  crc ^= (uint16_t)c << 8;
+  for (uint8_t i=0; i<8; ++i)
+    crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
+  return crc;
+}
 
-  motor_moveCCW_cmd = false;
-  motor_moveCW_cmd = false;
-  motor_stop_cmd = false;
+void sendCrcSuffix(uint16_t crc) {
+  char suffix[7];
+  snprintf(suffix, sizeof(suffix), "*%04X#", (unsigned int)crc);
+  Serial.println(suffix);
+}
 
-  if(!ENABLE_HEATER){
-    digitalWrite(HEATER_PIN, LOW);
-  }
+void sendFrame(const char *payload) {
+  uint16_t crc = 0xFFFF;
+  for (const char *q=payload; *q; ++q) crc=crc16Update(crc,(uint8_t)*q);
+  Serial.print('@'); Serial.print(payload); sendCrcSuffix(crc);
+}
 
-  if(!ENABLE_HUMIDIFIER){
-    digitalWrite(HUMIDIFIER_PIN, LOW);
-  }
-
-  if(!ENABLE_WATER_ELECTROVALVE){
-    digitalWrite(WATER_ELECTROVALVE_PIN, LOW);
+void readSerialFrames() {
+  if (rxActive && millis()-rxLastByte > 200UL) { rxActive=false; rxLen=0; ++crcErrors; }
+  // bounded input budget per loop; never wait for missing bytes.
+  for (uint8_t n=0; n<96 && Serial.available()>0; ++n) {
+    char c = (char)Serial.read();
+    rxLastByte=millis();
+    if (c=='@') { rxActive=true; rxLen=0; continue; }
+    if (!rxActive) continue;
+    if (c=='#') {
+      rxActive=false;
+      rxFrame[rxLen]='\0';
+      char *star=strrchr(rxFrame,'*');
+      if (!star || strlen(star+1)!=4) { ++crcErrors; continue; }
+      bool hex=true;
+      for(char *q=star+1; *q; ++q)
+        if (!((*q>='0' && *q<='9') || (*q>='A' && *q<='F') || (*q>='a' && *q<='f'))) hex=false;
+      if (!hex) { ++crcErrors; continue; }
+      unsigned long received=strtoul(star+1,NULL,16);
+      *star='\0';
+      uint16_t crc=0xFFFF;
+      for(const char *q=rxFrame; *q; ++q) crc=crc16Update(crc,(uint8_t)*q);
+      if (crc!=received) { ++crcErrors; continue; }
+      processCommand(rxFrame);
+    } else if (rxLen < sizeof(rxFrame)-1 && c>=32 && c<=126) {
+      rxFrame[rxLen++]=c;
+    } else { rxActive=false; rxLen=0; ++crcErrors; }
   }
 }
 
+bool parseNumber(const char *s, float &value) {
+  char *end;
+  if (!*s) return false;
+  value = (float)strtod(s, &end);
+  return end!=s && *end=='\0' && isfinite(value);
+}
+bool parseBool(const char *s, bool &value) {
+  if (!strcmp(s,"True")) {value=true; return true;}
+  if (!strcmp(s,"False")) {value=false; return true;}
+  return false;
+}
+
+void processCommand(char *payload) {
+  size_t len=strlen(payload);
+  if (len<3 || payload[0]!='<' || payload[len-1]!='>') {++crcErrors; return;}
+  payload[len-1]='\0';
+  if (strchr(payload+1,'<') || strchr(payload+1,'>')) {++crcErrors; return;}
+  char tag[TAG_LEN], value[VALUE_LEN], uid[UID_LEN];
+  if (!splitCommand(payload+1,tag,sizeof(tag),value,sizeof(value),uid,sizeof(uid))) {++crcErrors;return;}
+  bool flag=false; float f=0;
+  if (!strcmp(tag,"ALIVE")) {
+    if (*uid || !parseBool(value,flag)) return;
+    if (commsLossAlarmActive && pythonEverAlive) {
+      commsLossLastDurationMs=millis()-commsLossSilenceStartMs; ++commsLossCount;
+    }
+    if (!serial_communication_is_ok) {
+      // State leases must be refreshed by Python after recovery; no latent outputs.
+      lastAckUid[0]='\0';
+    }
+    serial_communication_is_ok=true; pythonEverAlive=true;
+    commsLossAlarmActive=false; last_serial_alive_time=millis(); alive_bit=flag;
+    return;
+  }
+  if (!serial_communication_is_ok || millis()-last_serial_alive_time>serial_alive_timeout_ms) return;
+  if (strlen(uid)!=8 || strspn(uid,"0123456789ABCDEF")!=8) return;
+  bool duplicate=!strcmp(uid,lastAckUid);
+  if (duplicate) {
+    if (strcmp(tag,lastAckTag) || strcmp(value,lastAckValue)) return;
+  } else {
+    unsigned long now=millis();
+    if (!strcmp(tag,"FAN01") && parseNumber(value,f) && f>=0 && f<=1) {
+      fan_speed_cmd=f; fan_speed_last_cmd=f; analogWrite(FAN_PWM_PIN,(int)(f*255.0f+0.5f));
+    } else if (!strcmp(tag,"PWM01") && parseNumber(value,f) && f>=0 && f<=1) {
+      u_cmd=f; lastCmdMs=now;
+      if (f>0) heaterRelayRequest=false;
+      if (f==0) u_latched=0;  // stop immediately, not at next window
+      // At start after safety lock, only a new command can restore power.
+      if (f>0 && (!fanAllowsHeater() || thermalLockout)) {u_cmd=0; u_latched=0;}
+    } else if (!strcmp(tag,"HTR01") && parseBool(value,flag)) {
+      heaterRelayRequest=flag; lastRelayCmdMs=now;
+      if (flag) {u_cmd=0;u_latched=0;}
+    } else if (!strcmp(tag,"HUMER01") && parseBool(value,flag)) {
+      humidityRequest=flag; lastHumCmdMs=now;
+    } else if (!strcmp(tag,"ELV01") && parseBool(value,flag)) {
+      valveRequest=flag; lastValveCmdMs=now;
+      if (!flag) waterFillStart=0;
+    } else if (!strcmp(tag,"VRESET") && parseBool(value,flag) && flag) {
+      if (!valveRequest) {waterFillFault=false; waterFillStart=0;}
+    } else if (!strcmp(tag,"MRESET") && parseBool(value,flag) && flag) {
+      if (current_DC_motorState_1==STOPPED_STATUS && !(getCW() && getCCW())) motorFault=false;
+    } else if (!strcmp(tag,"WMIN01") && parseNumber(value,f) && f>=0 && f<=5000) {
+      water_min_g=f;
+    } else if (!strcmp(tag,"WMAX01") && parseNumber(value,f) && f>=0 && f<=5000) {
+      water_max_g=f;
+    } else if (!strcmp(tag,"STPR01")) {
+      if (!strcmp(value,"STOP")) {stopMotion();}
+      else if (!strcmp(value,"MCW")) {if (!motorFault) startMotion(true);}
+      else if (!strcmp(value,"MCCW")) {if (!motorFault) startMotion(false);}
+      else return;
+    } else if (!strcmp(tag,"SIG01")) {
+      if (!strcmp(value,"NORMAL")) lastCommandedMachineSignal=SIG_NORMAL;
+      else if (!strcmp(value,"WARNING")) lastCommandedMachineSignal=SIG_WARNING;
+      else if (!strcmp(value,"ALARM")) lastCommandedMachineSignal=SIG_ALARM;
+      else return;
+    } else return;
+    strcpy(lastAckTag,tag); strcpy(lastAckValue,value); strcpy(lastAckUid,uid);
+  }
+  char ack[ACK_LEN];
+  snprintf(ack,sizeof(ack),"<%s,%s,%s>",tag,value,uid);
+  sendFrame(ack);
+}
+
+void serviceCommunication() {
+  if (millis()-last_serial_alive_time>serial_alive_timeout_ms) {
+    if (!commsLossAlarmActive) {
+      commsLossAlarmActive=true; commsLossSilenceStartMs=last_serial_alive_time;
+      stopMotion();
+    }
+    serial_communication_is_ok=false;
+    u_cmd=0; u_latched=0; heaterRelayRequest=false; humidityRequest=false; valveRequest=false;
+    fan_speed_cmd=0; waterFillStart=0; analogWrite(FAN_PWM_PIN,0);
+    digitalWrite(HEATER_PIN,LOW); digitalWrite(HEATER_PWM_PIN,LOW);
+    digitalWrite(HUMIDIFIER_PIN,LOW); digitalWrite(WATER_ELECTROVALVE_PIN,LOW);
+  }
+}
+
+void updateThermalSafety() {
+  uint8_t valid=0;
+  float highest=-100;
+  for (uint8_t i=0;i<4;i++) {
+    float t=temperatures[i];
+    if (isfinite(t) && t>=5 && t<=80) {++valid; if(t>highest) highest=t;}
+    else if (isfinite(t) && t>80 && t!=85.0f) highest=t;
+  }
+  tempMeasured=valid>=2;
+  if (tempMeasured) lastValidTempAt=millis();
+  if (!tempMeasured || highest>=TEMP_TRIP_C) thermalLockout=true;
+  else if (highest<=TEMP_RESUME_C) thermalLockout=false;
+}
+
+void serviceWater() {
+#if !SIMULATION
+  unsigned long now=millis();
+  unsigned long interval = valveRequest && !waterFillFault ? WATER_FILL_SAMPLE_MS : waterWeight_timeInterval;
+  // Do not sample while the egg tray moves; retain last valid value until stale.
+  bool moving = current_DC_motorState_1 != STOPPED_STATUS;
+  if (!waterSampling && !moving && now-last_waterWeight_measurementTime>=interval) {
+    waterSampling=true; waterSampleStart=now; waterSampleSum=0; waterSampleCount=0;
+  }
+  if (waterSampling) {
+    if (moving) {waterSampling=false; return;}
+    if (now-waterSampleStart>=WATER_SAMPLE_TIMEOUT_MS) {
+      waterSampling=false; waterWeightMeasuredValid=false; waterWeight=NAN;
+      last_waterWeight_measurementTime=now;
+    } else if (scale.is_ready()) {
+      // Only a ready single sample, no wait for five conversions; leave HX711 powered.
+      float g=scale.get_units(1);
+      if (!isfinite(g) || g < -50 || g > 5500) {
+        waterSampling=false; waterWeightMeasuredValid=false; waterWeight=NAN;
+        last_waterWeight_measurementTime=now;
+      } else {
+        waterSampleSum+=g;
+        if (++waterSampleCount>=5) {
+          waterWeightMeasured=waterSampleSum/waterSampleCount;
+          if (waterWeightMeasured<0) waterWeightMeasured=0;
+          waterWeight=waterWeightMeasured;
+          waterWeightMeasuredValid=true; waterWeightValidAt=now;
+          last_waterWeight_measurementTime=now; waterSampling=false;
+        }
+      }
+    }
+  }
+#endif
+}
+
+void serviceOutputs() {
+  unsigned long now=millis();
+  if (!tempMeasured || now-lastValidTempAt>TEMP_MAX_AGE_MS) thermalLockout=true;
+  if (!serial_communication_is_ok || now-lastCmdMs>FAILSAFE_MS) {u_cmd=0;u_latched=0;}
+  if (now-lastRelayCmdMs>STATE_COMMAND_LEASE_MS) heaterRelayRequest=false;
+  if (now-lastHumCmdMs>STATE_COMMAND_LEASE_MS) humidityRequest=false;
+  if (now-lastValveCmdMs>STATE_COMMAND_LEASE_MS) valveRequest=false;
+  bool heatAllowed=serial_communication_is_ok && !thermalLockout && fanAllowsHeater() && ENABLE_HEATER;
+  heaterInterlockTripped=!fanAllowsHeater();
+  if (!heatAllowed) {u_latched=0;u_cmd=0;heaterRelayRequest=false;}
+  if (now-windowStart>=WINDOW_MS) {
+    windowStart+=((now-windowStart)/WINDOW_MS)*WINDOW_MS;
+    u_latched=u_cmd;
+  }
+  digitalWrite(HEATER_PIN,heatAllowed && heaterRelayRequest ? HIGH : LOW);
+  digitalWrite(HEATER_PWM_PIN, heatAllowed && !heaterRelayRequest &&
+    (now-windowStart < (unsigned long)(u_latched*WINDOW_MS)) ? HIGH:LOW);
+  bool validWater=waterWeightMeasuredValid && now-waterWeightValidAt<=WATER_MAX_AGE_MS;
+
+  if (!validWater || water_min_g>=water_max_g || waterWeightMeasured<water_min_g) waterLockout=true;
+  else if (waterWeightMeasured>=water_min_g+WATER_RESUME_MARGIN_G) waterLockout=false;
+  bool validHum=isfinite(humidity_fromDHT22) && humidity_fromDHT22>=0 && humidity_fromDHT22<=100;
+  waterInterlockTripped=waterLockout;
+  digitalWrite(HUMIDIFIER_PIN,serial_communication_is_ok && ENABLE_HUMIDIFIER &&
+    humidityRequest && !waterLockout && validHum ? HIGH:LOW);
+  bool valveAllowed=serial_communication_is_ok && ENABLE_WATER_ELECTROVALVE &&
+    valveRequest && validWater && now-waterWeightValidAt<=WATER_FILL_MAX_AGE_MS && water_min_g<water_max_g &&
+    waterWeightMeasured<water_max_g && !waterFillFault;
+  if (valveAllowed && !waterFillStart) waterFillStart=now ? now : 1;
+  if (valveRequest && waterFillStart && now-waterFillStart>=WATER_MAX_FILL_MS) {
+    waterFillFault=true; valveAllowed=false;
+  }
+  if (!valveRequest) waterFillStart=0;
+  // The maximum level is enforced locally even if PC requests force ON.
+  digitalWrite(WATER_ELECTROVALVE_PIN,valveAllowed ? HIGH:LOW);
+  MachineSignal wanted=(commsLossAlarmActive || thermalLockout || motorFault || waterFillFault)
+    ? SIG_ALARM : (waterLockout || !fanAllowsHeater() ?
+      (lastCommandedMachineSignal==SIG_ALARM ? SIG_ALARM:SIG_WARNING) : lastCommandedMachineSignal);
+  if (wanted!=currentMachineSignal) setMachineSignal(wanted);
+}
+
+void stopMotion() {
+  motorStop(DC_MOTOR_1_IN1,DC_MOTOR_1_IN2);
+  if (!DC_MOTOR_ACTIVATED) eggsTurnerStepperMotor.stopMotor();
+  current_DC_motorState_1=STOPPED_STATUS;
+#if SIMULATION
+  _sim_moving=false;
+#endif
+}
+void startMotion(bool cw) {
+  if (!serial_communication_is_ok || motorFault || (getCW() && getCCW())) return;
+  homingDone=true;
+  if ((cw && getCW()) || (!cw && getCCW())) {
+    stopMotion(); queueOutgoing(cw ? "<IND_CW,1>" : "<IND_CCW,1>"); return;
+  }
+  MotorState dir=cw ? CW_STATUS:CCW_STATUS;
+  if (current_DC_motorState_1==dir) return; // retry does not extend timeout
+  stopMotion();
+  if (DC_MOTOR_ACTIVATED) {
+    if(cw) motorCW(DC_MOTOR_1_IN1,DC_MOTOR_1_IN2);
+    else motorCCW(DC_MOTOR_1_IN1,DC_MOTOR_1_IN2);
+  } else {
+    if(cw) eggsTurnerStepperMotor.moveForward(STEPPER_MOTOR_SPEED_DEFAULT);
+    else eggsTurnerStepperMotor.moveBackward(STEPPER_MOTOR_SPEED_DEFAULT);
+  }
+  current_DC_motorState_1=dir; motorStartedAt=millis();
+#if SIMULATION
+  if(cw) sim_startCW(); else sim_startCCW();
+#endif
+}
+void serviceMotion() {
+  if (!DC_MOTOR_ACTIVATED) eggsTurnerStepperMotor.periodicRun();
+  bool cw=getCW(), ccw=getCCW();
+  if (!serial_communication_is_ok) {stopMotion(); return;}
+  if (cw && ccw) {motorFault=true; stopMotion(); return;}
+  if (!homingDone && millis()>=5000UL && !motorFault) {
+    homingDone=true;
+    if(cw || ccw) queueOutgoing(cw ? "<IND_CW,1>" : "<IND_CCW,1>");
+    else startMotion(false);
+  }
+  if ((current_DC_motorState_1==CW_STATUS && cw) ||
+      (current_DC_motorState_1==CCW_STATUS && ccw)) {
+    stopMotion(); queueOutgoing(cw ? "<IND_CW,1>" : "<IND_CCW,1>");
+  }
+  if (current_DC_motorState_1!=STOPPED_STATUS && millis()-motorStartedAt>=MOTOR_MAX_RUN_MS) {
+    motorFault=true; stopMotion();
+  }
+}
+
+void sendTelemetry() {
+  // All process values and actual output states share one CRC-protected frame.
+  bool validWater=waterWeightMeasuredValid && millis()-waterWeightValidAt<=WATER_MAX_AGE_MS;
+  for (uint8_t i=0;i<4;i++) {
+    dtostrf(temperatures[i],1,2,fbuffChar); queueOutgoing("<TMP%02u,%s>",(unsigned int)i+1,fbuffChar);
+  }
+  dtostrf(humidity_fromDHT22,1,1,fbuffChar); queueOutgoing("<HUM01,%s>",fbuffChar);
+  dtostrf(temp_fromDHT22,1,1,fbuffChar); queueOutgoing("<HTP01,%s>",fbuffChar);
+  dtostrf(temperature_externalTemperatureSensor,1,2,fbuffChar); queueOutgoing("<EXTT,%s>",fbuffChar);
+  dtostrf(validWater ? waterWeightMeasured : NAN,1,1,fbuffChar); queueOutgoing("<WGT01,%s>",fbuffChar);
+  queueOutgoing("<WOK,%d>",validWater ? 1:0);
+  queueOutgoing("<WAGE,%lu>",waterWeightMeasuredValid ? (millis()-waterWeightValidAt)/1000UL:999UL);
+  queueOutgoing("<MEM,%d>",freeRam()); queueOutgoing("<UPT,%lu>",millis());
+  queueOutgoing("<CLDUR,%lu>",commsLossLastDurationMs); queueOutgoing("<CLOSS,%u>",commsLossCount);
+  queueOutgoing("<HINT,%d>",heaterInterlockTripped ? 1:0);
+  queueOutgoing("<WINT,%d>",waterInterlockTripped ? 1:0);
+  queueOutgoing("<TINT,%d>",thermalLockout ? 1:0);
+  queueOutgoing("<VFLT,%d>",waterFillFault ? 1:0);
+  queueOutgoing("<MFLT,%d>",motorFault ? 1:0);
+  queueOutgoing("<MST,%d>",(int)current_DC_motorState_1);
+  queueOutgoing("<ILCW,%d>",getCW()?1:0);
+  queueOutgoing("<ILCCW,%d>",getCCW()?1:0);
+  queueOutgoing("<HOUT,%d>",(digitalRead(HEATER_PIN)||digitalRead(HEATER_PWM_PIN))?1:0);
+  queueOutgoing("<UOUT,%d>",(int)(u_latched*1000.0f+0.5f));
+  queueOutgoing("<FOUT,%d>",(int)(fan_speed_cmd*1000.0f+0.5f));
+  queueOutgoing("<HUMOUT,%d>",digitalRead(HUMIDIFIER_PIN)?1:0);
+  queueOutgoing("<VOUT,%d>",digitalRead(WATER_ELECTROVALVE_PIN)?1:0);
+  queueOutgoing("<CRCERR,%lu>",crcErrors);
+  queueOutgoing("<LOOPUS,%lu>",maxLoopGapUs);
+  maxLoopGapUs=0;
+  uint16_t crc=0xFFFF;
+  Serial.print('@');
+  for(uint8_t i=0;i<listofDataToSend_numberOfData;i++) {
+    const char *q=listofDataToSend[i];
+    for(const char *r=q;*r;r++) crc=crc16Update(crc,(uint8_t)*r);
+    Serial.print(q);
+  }
+  sendCrcSuffix(crc);
+  listofDataToSend_numberOfData=0;
+}
 
 // ============================================================
 //  Inductor read helpers – single call point for sim vs hardware
@@ -1412,9 +1194,13 @@ void sim_generateSensors() {
    frammentazione da temere; resta comunque utile come diagnostica generale.
 */
 int freeRam() {
+#if defined(__AVR__)
   extern int __heap_start, *__brkval;
   int v;
   return (int)&v - (__brkval == 0 ? (int)&__heap_start : (int)__brkval);
+#else
+  return -1; // not available outside AVR
+#endif
 }
 
 /*
@@ -1458,60 +1244,6 @@ void addressToCharArray(DeviceAddress deviceAddress, char *charArray) {
     byteToHex(deviceAddress[i], &charArray[i * 2]);
   }
   charArray[16] = '\0';
-}
-
-int readFromBoard(){
-  receivingDataFromBoard = true;
-  byte rcIndex = 0;
-  bool saving = false;
-  bool enableReading = false;
-  byte receivedCommandsIndex = 0;
-
-  unsigned long  startReceiving = millis();
-
-  while(receivingDataFromBoard){
-    if(Serial.available() > 0){
-      startReceiving = millis();
-      char rc = Serial.read();
-
-      if(rc == '@'){
-        enableReading = true;
-      }
-
-      if(enableReading){
-        if(rc == '<'){
-          saving = true;
-          rcIndex = 0;
-        }
-        else if(rc == '>'){
-          // Scrive direttamente nel buffer fisso del comando corrente: niente
-          // più buffer di appoggio da ricopiare in una String.
-          if (receivedCommandsIndex < MAX_NUMBER_OF_COMMANDS_TO_BOARD) {
-            receivedCommands[receivedCommandsIndex][rcIndex] = '\0';
-            receivedCommandsIndex ++;
-          }
-          rcIndex = 0;
-          saving = false;
-        }
-        else if(rc == '#'){
-          receivingDataFromBoard = false;
-        }
-        else{
-          if(saving && receivedCommandsIndex < MAX_NUMBER_OF_COMMANDS_TO_BOARD
-                    && rcIndex < (INCOMING_CMD_LEN - 1)){
-            receivedCommands[receivedCommandsIndex][rcIndex] = rc;
-            rcIndex ++;
-          }
-        }
-      }
-    }
-    else{
-      if((millis() - startReceiving) > 150){
-        receivingDataFromBoard = false;
-      }
-    }
-  }
-  return receivedCommandsIndex;
 }
 
 /*
@@ -1611,20 +1343,20 @@ bool splitCommand(const char *input,
   const char *secondComma = strchr(firstComma + 1, ',');
 
   size_t tagLen = (size_t)(firstComma - input);
-  if (tagLen >= tagSize) tagLen = tagSize - 1;
+  if (tagLen >= tagSize) return false;
   strncpy(tag, input, tagLen);
   tag[tagLen] = '\0';
 
   const char *valueStart = firstComma + 1;
   const char *valueEnd = secondComma ? secondComma : (input + strlen(input));
   size_t valueLen = (size_t)(valueEnd - valueStart);
-  if (valueLen >= valueSize) valueLen = valueSize - 1;
+  if (valueLen >= valueSize) return false;
   strncpy(value, valueStart, valueLen);
   value[valueLen] = '\0';
 
   if (secondComma) {
     size_t uidLen = strlen(secondComma + 1);
-    if (uidLen >= uidSize) uidLen = uidSize - 1;
+    if (uidLen >= uidSize) return false;
     strncpy(uid, secondComma + 1, uidLen);
     uid[uidLen] = '\0';
   } else {

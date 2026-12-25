@@ -17,6 +17,7 @@ import json
 import shutil
 import math
 import threading
+import binascii
 from flask import Flask, render_template, request, jsonify
 from flask_socketio import SocketIO, emit as sio_emit
 
@@ -161,10 +162,10 @@ BROWSER_LITE_MODE = None
 """
 # Buchi fra frame: sopra FRAME_GAP_LOG_MS si scrive una riga di log (INFO), solo sopra
 # FRAME_GAP_ALARM_MS diventa ALARM. Sul Raspberry silenzi di qualche secondo sono noti.
-FRAME_GAP_LOG_MS = 1500
+FRAME_GAP_LOG_MS = 3500
 FRAME_GAP_ALARM_MS = 10000
 identifiers = ["TMP", "HUM", "HTP", "IND", "EXTT", "WGT"]  # Global variable
-command_tags = ["HTR01", "HUMER01", "STPR01", "ELV01", "PWM01", "FAN01", "WMIN01", "SIG01"]
+command_tags = ["HTR01", "HUMER01", "STPR01", "ELV01", "PWM01", "FAN01", "WMIN01", "WMAX01", "SIG01", "VRESET", "MRESET"]
 
 # Classi di messaggio per la torretta luminosa (vedi SIG01 lato Arduino):
 # verde = normal operation, arancione = warning, rosso = alarm (attiva anche il buzzer).
@@ -275,7 +276,7 @@ def append_text_safe(file_path, text, encoding='utf-8'):
 flask_app = Flask(__name__)
 flask_app.config['SECRET_KEY'] = 'incubator_secret_key_2024'
 flask_app.config['TEMPLATES_AUTO_RELOAD'] = True
-socketio = SocketIO(flask_app, cors_allowed_origins="*", async_mode='threading')
+socketio = SocketIO(flask_app, async_mode='threading')
 web_bridge = None  # assigned in __main__
 
 
@@ -288,36 +289,44 @@ def index():
 def on_connect():
     """Send current state to a newly connected browser."""
     if web_bridge:
-        sio_emit('full_state', web_bridge.current_state)
+        state = dict(web_bridge.current_state)
+        if state.get("view"):
+            state["view"] = dict(state["view"])
+            state["view"]["telemetryAgeMs"] = max(0, int(time.time()*1000)-state["view"].get("telemetryTimestamp",0))
+        sio_emit('full_state', state)
         sio_emit('chart_history', list(web_bridge._chart_buf))
 
 
 @socketio.on('button_click')
 def on_button_click(data):
-    if web_bridge:
+    if web_bridge and isinstance(data, dict):
         web_bridge.button_clicked.emit(data.get('name', ''))
 
 
 @socketio.on('spinbox_change')
 def on_spinbox_change(data):
-    if web_bridge:
-        web_bridge.float_spinBox_value_changed.emit(
-            data.get('name', ''), float(data.get('value', 0.0))
-        )
+    if web_bridge and isinstance(data, dict):
+        try:
+            v = float(data.get('value'))
+        except (ValueError, TypeError):
+            return
+        if math.isfinite(v):
+            web_bridge.float_spinBox_value_changed.emit(data.get('name', ''), v)
 
 
 @socketio.on('radio_toggle')
 def on_radio_toggle(data):
-    if web_bridge:
-        web_bridge.radio_button_toggled.emit(
-            data.get('name', ''), bool(data.get('state', False))
-        )
+    if web_bridge and isinstance(data, dict) and isinstance(data.get('state'), bool):
+        web_bridge.radio_button_toggled.emit(data.get('name', ''), data['state'])
 
 
 @socketio.on('date_change')
 def on_date_change(data):
-    if web_bridge:
-        d = date.fromisoformat(data.get('date', '2000-01-01'))
+    if web_bridge and isinstance(data, dict):
+        try:
+            d = date.fromisoformat(data.get('date', ''))
+        except (TypeError, ValueError):
+            return
         web_bridge.date_changed.emit('incubationStartDate', d)
 
 
@@ -448,439 +457,302 @@ def api_csv_data():
 # ---------------------------------------------------------------------------
 
 
-class SerialThread(threading.Thread):
-    data_received = Signal(list)
-    board_reset_detected = Signal()  # Arduino ripartito: vedi tag BOOT
-    comms_loss_detected = Signal(dict)  # il firmware ha segnalato una perdita di comunicazione (tag CLOSS/CLDUR)
+# Protocol revision 2: CRC-16/CCITT-FALSE, strict ACKs, no legacy fallback.
+def encode_frame(payload):
+    raw = payload.encode("ascii")
+    return b"@" + raw + f"*{binascii.crc_hqx(raw, 0xFFFF):04X}#".encode("ascii")
 
-    def __init__(self, port = portSetup, baudrate = baudrateSetup):
+
+def decode_frame(raw):
+    """raw contains only the bytes between @ and #."""
+    try:
+        payload, crc = raw.rsplit(b"*", 1)
+        if not re.fullmatch(rb"[0-9A-Fa-f]{4}", crc):
+            return None
+        if binascii.crc_hqx(payload, 0xFFFF) != int(crc, 16):
+            return None
+        text = payload.decode("ascii")
+        if not re.fullmatch(r"(?:<[^<>*#@]+>)+", text):
+            return None
+        return text
+    except (ValueError, UnicodeError):
+        return None
+
+
+class SerialThread(threading.Thread):
+    data_received = Signal(dict)
+    board_reset_detected = Signal()
+    comms_loss_detected = Signal(dict)
+    connection_lost = Signal()
+
+    def __init__(self, port=portSetup, baudrate=baudrateSetup):
         super().__init__()
         self.port = port
         self.baudrate = baudrate
-        self.command_queue = queue.Queue()  # Queue for outgoing commands
-        self.retry_interval = 1 #sleeping time in seconds
-        self.max_retries = 5
         self.running = True
-        self.serial_port = None  # To store the serial port object
+        self.serial_port = None
         self.serial_port_successfully_opened = False
         self.serial_thread_ready_to_go = False
-        
         self.awaiting_ack = None
-        self.ack_received_flag = False
-        self.failed_commands = []
-
-        # Diagnostica scheda (tag UPT/MEM nel frame periodico)
-        self.board_uptime_ms = None
-        self.heater_interlock_active = False   # tag HINT: interblocco riscaldatore-ventola del firmware
-        self.water_interlock_active = False    # tag WINT: interblocco umidificatore-livello acqua del firmware
-        self.comms_loss_count_seen = None      # tag CLOSS: ultimo contatore visto (None = ancora nessun frame)
-        self.comms_loss_last_ms = 0            # tag CLDUR: durata dell'ultima perdita
-        # Diagnostica lato PC dei "buchi" fra frame: quanto è durata al massimo
-        # l'elaborazione di un frame (emit sincrono nel thread di lettura) e la
-        # massima pausa fra due giri del ciclo di lettura, dall'ultimo frame UPT.
-        self.max_emit_duration_s = 0.0
-        self.max_loop_gap_s = 0.0
+        self.ack_timeout = 0.8
+        self.max_retries = 3
+        self._tx_lock = threading.Lock()
+        self._pending = {}  # latest value per tag; coalesce obsolete actuator commands
+        self._heartbeat = None
+        self._heartbeat_sent = False
         self._last_loop_t = None
+        self.board_uptime_ms = None
         self.board_free_ram = None
-        self.last_boot_log_time = 0.0
-        self.boot_burst_count = 0
-        self.max_retries = 3
-        self.ack_timeout = 0.5 # time.time() returns seconds. Suggested is 300-500ms
-        
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        # Create a Log folder if it doesn't exist
-        self.serial_thread_log_folder_path = os.path.join(script_dir, 'SerialThread_Log')
-        if not os.path.exists(self.serial_thread_log_folder_path):
-            os.makedirs(self.serial_thread_log_folder_path)
-        '''
-        self.pending_command = None
-        self.failed_commands = []
-        self.ack_timeout = 0.5  # secondi
-        self.max_retries = 3
-        self.last_sent_time = None
-        '''
-    def open_serial_port(self):
-        retries = 0
-        while retries < self.max_retries:
-            try:
-                self.serial_thread_log_message('INFO', 'Estabilishing serial connection')
-                self.serial_port = serial.Serial(self.port, self.baudrate, timeout=1)
-                time.sleep(3)
-                self.serial_thread_log_message('INFO', 'Serial port opened successfully')
-                # Discard any initial data to avoid decode errors
-                self.serial_port.reset_input_buffer()
-                self.serial_port.reset_output_buffer()
-                return True
-            except serial.SerialException as e:
-                self.serial_thread_log_message('ERROR', f"Failed to open serial port: {e}. Retrying in {self.retry_interval} seconds...")
-                time.sleep(self.retry_interval)
-                retries += 1
-        return False
- 
-    def run(self):
-        self.serial_port_successfully_opened = self.open_serial_port()
-        if not self.serial_port_successfully_opened:
-            self.serial_thread_log_message('ERROR', 'Unable to open serial port after multiple attempts.')
-            return
-        sync_waiting_time_s = 5
-        self.serial_thread_log_message('INFO', f"Waiting {sync_waiting_time_s} seconds for Arduino to setup")
-        time.sleep(sync_waiting_time_s)
-        self.serial_thread_ready_to_go = True
+        self.comms_loss_count_seen = None
+        self.heater_interlock_active = False
+        self.water_interlock_active = False
+        self._last_crc_log = 0.0
+        self._last_summary = time.monotonic()
+        self.last_frame_at = None
+        self.counters = dict(tx=0, ack=0, retry=0, failed=0, crc=0, bad_ack=0,
+                             duplicate=0, rx=0, board_crc=0)
+        self._recent_acked = deque(maxlen=32)
+        self.serial_thread_log_folder_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "SerialThread_Log")
+        os.makedirs(self.serial_thread_log_folder_path, exist_ok=True)
 
-        buffer = ''
-        startRx = False
-        saving = False
-        identifiers_data_list = []
+    def serial_thread_log_message(self, error_type, message):
+        if error_type != "INFO":
+            print(message)
+        now = datetime.now()
+        path = os.path.join(self.serial_thread_log_folder_path, f"log_{now:%Y-%m-%d}.txt")
+        append_text_safe(path, f"[{error_type}] {message} @ {now:%Y-%m-%d %H:%M:%S}\n")
 
-        decode_error_count = 0
-        decode_error_threshold = 10  # Number of decode errors before resetting serial port
-
-        '''
-        def log_error(msg):
-            print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] ERROR: {msg}")
-        '''
-        
-        try:
-            while self.running:
-                now_loop = time.monotonic()
-                if self._last_loop_t is not None:
-                    self.max_loop_gap_s = max(self.max_loop_gap_s, now_loop - self._last_loop_t)
-                self._last_loop_t = now_loop
-                while self.serial_port.in_waiting > 0:
-                    try:
-                        dataRead = self.serial_port.read().decode('utf-8')
-                        decode_error_count = 0
-                    except UnicodeDecodeError as e:
-                        decode_error_count += 1
-                        self.serial_thread_log_message('ALARM', f"Decode error (#{decode_error_count}): {e}. Resetting buffer and flags.")
-                        
-                        startRx = False
-                        buffer = ''
-                        saving = False
-
-                        if decode_error_count >= decode_error_threshold:
-                            self.serial_thread_log_message('CRITICAL', 'Too many decode errors. Resetting serial port.')
-                            self.close_serial_port()
-                            time.sleep(1)
-                            self.open_serial_port()
-                            decode_error_count = 0
-                        continue
-
-                    if dataRead == '@':
-                        startRx = True
-                        buffer = ''
-                        identifiers_data_list.clear()
-                        saving = False
-                    elif startRx:
-                        buffer += dataRead
-
-                        if dataRead == '#':
-                            # Messaggio completo ricevuto, es: @<TMP01,17.5><HTR01, True, 08CA9775><STPR01, False, 1234ABCD>#
-                            startRx = False
-                            trimmed_buffer = buffer.strip('@').strip('#')
-                            #print(f"🔍 Full buffer received: {trimmed_buffer!r}")
-                            if trimmed_buffer:
-                                self.decode_message(self, trimmed_buffer, identifiers_data_list, self)
-
-                            buffer = ''
-
-                            if identifiers_data_list:
-                                t_emit = time.monotonic()
-                                self.data_received.emit(identifiers_data_list)
-                                self.max_emit_duration_s = max(self.max_emit_duration_s,
-                                                               time.monotonic() - t_emit)
-                                identifiers_data_list.clear()
-
-                self._try_send_next_command()
-                
-                time.sleep(0.1)
-
-
-        except serial.SerialException as e:
-            self.serial_thread_log_message('ERROR', f"Serial error: {e}")
-            
-        finally:
-            self.close_serial_port()
-            
-    def _try_send_next_command(self):
-        # Se sto già aspettando un ACK, controllo timeout/flag
-        if self.awaiting_ack:
-            if self.ack_received_flag:
-                # ACK arrivato: sblocco
-                self.awaiting_ack = None
-                self.ack_received_flag = False
-                return
-            elif time.time() - self.awaiting_ack["timestamp"] >= self.ack_timeout:
-                cmd_obj = self.awaiting_ack["command"]
-                retries = cmd_obj["retry_count"] + 1
-                if retries <= self.max_retries:
-                    cmd_obj["retry_count"] = retries
-                    self.serial_port.write(cmd_obj["formatted"].encode('utf-8'))
-                    # Stampiamo solo se non è ALIVE
-                    if cmd_obj["cmd"] != "ALIVE":
-                        self.serial_thread_log_message('WARNING', f"Retrying ({retries}) for: {cmd_obj['formatted']}")
-                    self.awaiting_ack["timestamp"] = time.time()
-                else:
-                    # Stampiamo solo se non è ALIVE
-                    if cmd_obj["cmd"] != "ALIVE":
-                        self.serial_thread_log_message('ALARM', f"⚠️ NO ACK for command: {cmd_obj['formatted']}")
-                    self.failed_commands.append(cmd_obj)
-                    self.awaiting_ack = None
-            return
-
-        # Altrimenti, se non ho comandi in attesa, ne prendo uno nuovo
-        if not self.command_queue.empty():
-            cmd_obj = self.command_queue.get()
-            formatted = cmd_obj["formatted"]
-            uid = cmd_obj["id"]
-
-            if uid is None:
-                # Comando senza ACK
-                self.serial_port.write(formatted.encode('utf-8'))
-                # Stampiamo solo se non è ALIVE
-                if cmd_obj["cmd"] != "ALIVE":
-                    self.serial_thread_log_message('INFO', f"Sent (no ACK needed): {formatted}")
-            else:
-                # Comando con ACK
-                self.serial_port.write(formatted.encode('utf-8'))
-                # Stampiamo solo se non è ALIVE
-                if cmd_obj["cmd"] != "ALIVE":
-                    self.serial_thread_log_message('INFO', f"Sent to Arduino: {formatted}")
-                cmd_obj["retry_count"] = 0
-                self.awaiting_ack = {
-                    "uid": uid,
-                    "command": cmd_obj,
-                    "timestamp": time.time()
-                }
-            
     def add_command(self, cmd, value):
-        if cmd in command_tags:
-            unique_id = uuid.uuid4().hex[:8].upper()  # ID breve, es. '3F7A91B2'
-            formatted_command = f"@<{cmd}, {value}, {unique_id}>#"
-        else:
-            unique_id = None
-            formatted_command = f"@<{cmd}, {value}>#"
+        if cmd == "ALIVE":
+            with self._tx_lock:
+                self._heartbeat = (encode_frame(f"<ALIVE,{value}>"), time.monotonic())
+            return
+        if cmd not in command_tags:
+            raise ValueError(f"Unknown command: {cmd}")
+        uid = uuid.uuid4().hex[:8].upper()
+        val = str(value)
+        item = dict(cmd=cmd, value=val, id=uid, retry_count=0,
+                    formatted=encode_frame(f"<{cmd},{val},{uid}>"))
+        with self._tx_lock:
+            self._pending[cmd] = item
 
-        self.command_queue.put({
-            "cmd": cmd,
-            "value": value,
-            "id": unique_id,
-            "formatted": formatted_command,
-            "retry_count": 0,
-        })
-    
-    def stop(self):
-        self.running = False
-        self.join()  # Ensure the thread finishes before returning
-        self.close_serial_port()
-        
+    def _write(self, data):
+        if self.serial_port.write(data) != len(data):
+            raise serial.SerialException("short serial write")
+
+    def _try_send_next_command(self):
+        now = time.monotonic()
+        # Heartbeat from control task, not generated by the serial thread.
+        # It never waits behind the ACK queue or sends a stale heartbeat.
+        with self._tx_lock:
+            hb, self._heartbeat = self._heartbeat, None
+        if hb and now - hb[1] < 2.5:
+            self._write(hb[0])
+            self._heartbeat_sent = True
+        if not self._heartbeat_sent:
+            return
+        if self.awaiting_ack:
+            item = self.awaiting_ack["command"]
+            # Cancel only an obsolete command; normal OFF refreshes must not
+            # discard unrelated commands or their retries.
+            with self._tx_lock:
+                successor = self._pending.get(item["cmd"])
+                newer = successor is not None and successor["value"] != item["value"]
+                stop = self._pending.get("STPR01")
+                emergency = stop is not None and stop["value"]=="STOP" and item["cmd"]!="STPR01"
+                if emergency and not newer and successor is None:
+                    self._pending[item["cmd"]] = item
+            if newer or emergency:
+                self.awaiting_ack = None
+            elif now - self.awaiting_ack["timestamp"] >= self.ack_timeout:
+                if item["retry_count"] >= self.max_retries:
+                    self.counters["failed"] += 1
+                    self.serial_thread_log_message("ALARM", f"No ACK: {item['cmd']} {item['id']}")
+                    self.awaiting_ack = None
+                else:
+                    item["retry_count"] += 1
+                    self.counters["retry"] += 1
+                    self._write(item["formatted"])
+                    self.awaiting_ack["timestamp"] = now
+            if self.awaiting_ack:
+                return
+        with self._tx_lock:
+            if not self._pending:
+                return
+            # STOP and all de-energisation commands first, then configuration, then ON.
+            def priority(k):
+                v = self._pending[k]["value"]
+                if k == "STPR01" and v == "STOP":
+                    return 0
+                if k in ("PWM01","HTR01","HUMER01","ELV01") and v in ("0","0.0","False"):
+                    return 1
+                if k in ("FAN01","WMIN01","WMAX01","MRESET","VRESET"):
+                    return 2
+                return 3
+            k = min(self._pending, key=priority)
+            item = self._pending.pop(k)
+        self._write(item["formatted"])
+        self.counters["tx"] += 1
+        self.awaiting_ack = {"uid": item["id"], "command": item, "timestamp": now}
+
+    def handle_ack(self, tag, value, uid):
+        if not self.awaiting_ack or uid != self.awaiting_ack["uid"]:
+            if uid in self._recent_acked:
+                self.counters["duplicate"] += 1
+            return
+        expected = self.awaiting_ack["command"]
+        if tag != expected["cmd"] or value != expected["value"]:
+            self.counters["bad_ack"] += 1
+            self.serial_thread_log_message("WARNING",
+                f"ACK mismatch uid={uid}: expected {expected['cmd']},{expected['value']}; got {tag},{value}")
+            return
+        self._recent_acked.append(uid)
+        self.counters["ack"] += 1
+        self.awaiting_ack = None
+
+    def _reset_protocol(self):
+        with self._tx_lock:
+            self._pending.clear()
+            self._heartbeat = None
+        self.awaiting_ack = None
+        self._heartbeat_sent = False
+        self.board_uptime_ms = None
+        self.comms_loss_count_seen = None
+
+    def _handle_frame(self, raw):
+        payload = decode_frame(raw)
+        if payload is None:
+            self.counters["crc"] += 1
+            if time.monotonic() - self._last_crc_log > 10:
+                self._last_crc_log = time.monotonic()
+                self.serial_thread_log_message("WARNING", "Frame rejected (CRC or syntax)")
+            return
+        data = {}
+        for msg in re.findall(r"<([^<>]+)>", payload):
+            parts = [x.strip() for x in msg.split(",")]
+            if len(parts) == 3:
+                self.handle_ack(*parts)
+            elif len(parts) == 2:
+                tag, raw_value = parts
+                if tag == "BOOT":
+                    self._reset_protocol()
+                    self.serial_thread_log_message("INFO", "Arduino boot / protocol v2")
+                    self.board_reset_detected.emit()
+                    return
+                try:
+                    value = float(raw_value)
+                    data[tag] = value if math.isfinite(value) else None
+                except ValueError:
+                    data[tag] = None
+        if not data:
+            return
+        # A partial data frame never counts as fresh sensor telemetry.
+        required = {"TMP01","TMP02","TMP03","TMP04","HUM01","HTP01","EXTT","WGT01",
+                    "WOK","WAGE","UPT","TINT","HINT","WINT","VFLT","MFLT","UOUT",
+                    "FOUT","HOUT","HUMOUT","VOUT","MST","ILCW","ILCCW","CRCERR"}
+        flags = ("WOK","TINT","HINT","WINT","VFLT","MFLT","HOUT","HUMOUT","VOUT","ILCW","ILCCW")
+        valid_meta = (all(data.get(k) in (0,1) for k in flags) and
+                      data.get("MST") in (0,1,2) and
+                      all(data.get(k) is not None and 0<=data[k]<=1000 for k in ("FOUT","UOUT")) and
+                      all(data.get(k) is not None and data[k]>=0 for k in ("WAGE","UPT","CRCERR")))
+        if not required.issubset(data) or not valid_meta:
+            self.counters["crc"] += 1
+            return
+        self.counters["rx"] += 1
+        now = time.monotonic()
+        self.last_frame_at = now
+        uptime = data.get("UPT")
+        if uptime is not None:
+            previous = self.board_uptime_ms
+            # millis() wraps after ~49.7 d; distinguish it from a reboot.
+            if previous is not None and uptime < previous and not (previous > 4e9 and uptime < 1e8):
+                self._reset_protocol()
+                self.board_reset_detected.emit()
+            elif previous is not None and uptime - previous > FRAME_GAP_LOG_MS:
+                self.serial_thread_log_message("WARNING", f"Frame gap: {uptime-previous:.0f} ms")
+            self.board_uptime_ms = uptime
+        self.board_free_ram = data.get("MEM")
+        self.heater_interlock_active = data.get("HINT") == 1
+        self.water_interlock_active = data.get("WINT") == 1
+        count = data.get("CLOSS")
+        if count is not None:
+            if self.comms_loss_count_seen is not None and count > self.comms_loss_count_seen:
+                self.comms_loss_detected.emit({"count": int(count-self.comms_loss_count_seen),
+                                              "duration_ms": data.get("CLDUR") or 0})
+            self.comms_loss_count_seen = count
+        self.counters["board_crc"] = int(data.get("CRCERR") or 0)
+        data["_received_at"] = now
+        data["_serial_counters"] = dict(self.counters)
+        self.data_received.emit(data)
+
+    def run(self):
+        while self.running:
+            try:
+                # USB adapters can reappear with a different Linux device name.
+                port = detect_serial_port() if self.port == portSetup else self.port
+                self.serial_port = serial.Serial(port, self.baudrate, timeout=0, write_timeout=0.5)
+                self.serial_port_successfully_opened = True
+                self.serial_thread_ready_to_go = True
+                self._reset_protocol()
+                self.serial_thread_log_message("INFO", f"Serial opened: {port}; CRC protocol v2")
+                self.board_reset_detected.emit()
+                buf = bytearray()
+                active = False
+                last_byte = time.monotonic()
+                while self.running:
+                    self._last_loop_t = time.monotonic()
+                    chunk = self.serial_port.read(min(self.serial_port.in_waiting, 4096) or 1)
+                    if active and self._last_loop_t - last_byte > 1:
+                        active = False
+                        buf.clear()
+                        self.counters["crc"] += 1
+                    for c in chunk:
+                        last_byte = self._last_loop_t
+                        if c == 64:  # @
+                            buf.clear()
+                            active = True
+                        elif active and c == 35:  # #
+                            active = False
+                            self._handle_frame(bytes(buf))
+                            buf.clear()
+                        elif active:
+                            if len(buf) >= 2048:
+                                active = False
+                                buf.clear()
+                                self.counters["crc"] += 1
+                            else:
+                                buf.append(c)
+                    self._try_send_next_command()
+                    if self._last_loop_t - self._last_summary >= 60:
+                        self._last_summary = self._last_loop_t
+                        self.serial_thread_log_message("INFO", f"Serial summary (cumulative): {self.counters}")
+                    time.sleep(0.02)
+            except (serial.SerialException, OSError) as exc:
+                self.serial_thread_log_message("WARNING", f"Serial unavailable: {exc}; retrying")
+            except Exception as exc:
+                self.serial_thread_log_message("ERROR", f"Serial processing failure: {exc!r}; retrying")
+            finally:
+                self.serial_port_successfully_opened = False
+                self.serial_thread_ready_to_go = False
+                self._reset_protocol()
+                self.close_serial_port()
+                self.connection_lost.emit()
+            if self.running:
+                time.sleep(2)
+
     def close_serial_port(self):
-        if self.serial_port and self.serial_port.is_open:
+        if self.serial_port is not None:
             try:
                 self.serial_port.close()
-                self.serial_thread_log_message('INFO', 'Serial port closed successfully')
-            except Exception as e:
-                self.serial_thread_log_message('ERROR', f"Error closing serial port: {e}")
+            except Exception:
+                pass
+            self.serial_port = None
 
-    @staticmethod
-    def decode_message(self, buffer, identifiers_data_list, serial_thread_instance):
-        import re
-
-        # Prende tutte le sottostringhe tra < e >
-        messages = re.findall(r"<([^>]+)>", buffer)
-        #print(f"🔍 Messages extracted: {messages}")
-        for msg in messages:
-            parts = [p.strip() for p in msg.split(',')]
-            #print(f"🔍 Parsing parts: {parts}")
-            #print(f"⏳ awaiting_ack right now: {serial_thread_instance.awaiting_ack!r}")
-
-            if len(parts) == 3:
-                cmd, value, uid = parts
-                #print(f"🔍 Detected potential ACK - cmd={cmd}, value={value}, uid={uid}")
-                # Se è un comando che richiede ACK e corrisponde all'atteso
-                if cmd in command_tags:
-                    if (serial_thread_instance.awaiting_ack and
-                        serial_thread_instance.awaiting_ack["uid"] == uid):
-                        self.serial_thread_log_message('INFO', f"✅ ACK ricevuto: {cmd}, {value}, ID={uid}")
-                        serial_thread_instance.ack_received_flag = True
-                else:
-                    self.serial_thread_log_message('ALARM', f"⚠️ ACK {uid} non atteso o awaiting_ack differente")
-                    # Non aggiungo ACK alla lista dati normali
-                    continue
-
-            elif len(parts) == 2:
-                info_name, info_value = parts
-
-                if info_name == "BOOT":
-                    # Arduino è ripartito: setup() ha rimesso i relè a LOW e u_cmd a 0.0,
-                    # quindi lo stato che il PC crede di aver impostato non è più vero.
-                    #
-                    # Il riavvio può ripetersi decine di volte al secondo (crash loop):
-                    # log e segnale vanno limitati a uno al secondo, altrimenti si
-                    # allaga il file di log e si martella la scheda di comandi.
-                    now_boot = time.time()
-                    serial_thread_instance.boot_burst_count += 1
-                    if (now_boot - serial_thread_instance.last_boot_log_time) >= 1.0:
-                        burst = serial_thread_instance.boot_burst_count
-                        serial_thread_instance.boot_burst_count = 0
-                        serial_thread_instance.last_boot_log_time = now_boot
-                        self.serial_thread_log_message(
-                            'ALARM', f"⚠️ Arduino riavviato (BOOT) x{burst} nell'ultimo secondo")
-                        serial_thread_instance.board_reset_detected.emit()
-                    continue
-
-                if info_name == "MEM":
-                    serial_thread_instance.board_free_ram = int(float(info_value))
-                    continue
-
-                if info_name == "HINT":
-                    active = int(float(info_value)) == 1
-                    if active != serial_thread_instance.heater_interlock_active:
-                        serial_thread_instance.heater_interlock_active = active
-                        if active:
-                            self.serial_thread_log_message(
-                                'ALARM',
-                                "⛔ INTERBLOCCO RISCALDATORE: ventole sotto soglia, il firmware "
-                                "tiene spento il riscaldatore. Controllare il duty delle ventole.")
-                        else:
-                            self.serial_thread_log_message(
-                                'INFO', "Interblocco riscaldatore-ventola rientrato.")
-                    continue
-
-                if info_name == "CLDUR":
-                    serial_thread_instance.comms_loss_last_ms = int(float(info_value))
-                    continue
-
-                if info_name == "CLOSS":
-                    # Contatore delle perdite di comunicazione tenuto dal firmware. Il primo
-                    # valore visto (o un valore più basso dopo un reset della scheda) fa solo
-                    # da riferimento: si segnala solo quando il contatore sale.
-                    count = int(float(info_value))
-                    seen = serial_thread_instance.comms_loss_count_seen
-                    if seen is None or count < seen:
-                        serial_thread_instance.comms_loss_count_seen = count
-                    elif count > seen:
-                        serial_thread_instance.comms_loss_count_seen = count
-                        serial_thread_instance.comms_loss_detected.emit({
-                            'count': count - seen,
-                            'duration_ms': serial_thread_instance.comms_loss_last_ms,
-                        })
-                    continue
-
-                if info_name == "WINT":
-                    active = int(float(info_value)) == 1
-                    if active != serial_thread_instance.water_interlock_active:
-                        serial_thread_instance.water_interlock_active = active
-                        if active:
-                            self.serial_thread_log_message(
-                                'WARNING',
-                                "💧 INTERBLOCCO UMIDIFICATORE: acqua sotto il livello minimo, il firmware "
-                                "tiene ferma la pompa. Riparte quando il livello risale.")
-                        else:
-                            self.serial_thread_log_message(
-                                'INFO', "Interblocco umidificatore-livello acqua rientrato.")
-                    continue
-
-                if info_name == "UPT":
-                    # DIAGNOSTICA dei "silenzi" di ~2.4 s sulla seriale.
-                    # L'uptime della scheda distingue le tre cause possibili, che
-                    # dal PC sono altrimenti indistinguibili.
-                    uptime_ms = int(float(info_value))
-                    previous = serial_thread_instance.board_uptime_ms
-                    serial_thread_instance.board_uptime_ms = uptime_ms
-                    ram = serial_thread_instance.board_free_ram
-
-                    if previous is not None:
-                        if uptime_ms < previous:
-                            self.serial_thread_log_message(
-                                'ALARM',
-                                f"⚠️ RESET SCHEDA: uptime tornato indietro "
-                                f"({previous} -> {uptime_ms} ms), RAM libera {ram} B")
-                            serial_thread_instance.board_reset_detected.emit()
-                        elif (uptime_ms - previous) > FRAME_GAP_LOG_MS:
-                            # Il buco nell'uptime può venire dalla scheda ferma, ma anche dal PC:
-                            # se il thread di lettura è bloccato (es. elaborazione lenta, scrittura
-                            # su SD) il buffer seriale si riempie, i frame in eccesso si perdono e
-                            # l'uptime "salta" lo stesso. I due valori sotto lo distinguono:
-                            # se uno dei due è vicino al buco, la causa è sul PC.
-                            self.serial_thread_log_message(
-                                'ALARM' if (uptime_ms - previous) > FRAME_GAP_ALARM_MS else 'INFO',
-                                f"⚠️ BUCO FRAME: {uptime_ms - previous} ms fra due frame "
-                                f"(nessun reset, uptime continuo), RAM libera {ram} B | "
-                                f"lato PC: elaborazione frame max {serial_thread_instance.max_emit_duration_s * 1000:.0f} ms, "
-                                f"pausa lettura max {serial_thread_instance.max_loop_gap_s * 1000:.0f} ms")
-                    # finestra di misura riparte a ogni frame UPT
-                    serial_thread_instance.max_emit_duration_s = 0.0
-                    serial_thread_instance.max_loop_gap_s = 0.0
-                    continue
-
-                if info_value.upper() == "NAN":
-                    number = 0.0
-                elif SerialThread.is_number(info_value):
-                    number = float(info_value) if '.' in info_value else int(info_value)
-                else:
-                    self.serial_thread_log_message('WARNING', f"Non-numeric data: {info_value}")
-                    continue
-
-                for identifier in identifiers:
-                    if info_name.startswith(identifier):
-                        identifiers_data_list.append({info_name: number})
-                        break
-
-            
-    def handle_ack(self, tag, value, uid):
-        if self.awaiting_ack and self.awaiting_ack["uid"] == uid:
-            self.serial_thread_log_message('INFO', f"✅ ACK ricevuto: {tag}, {value}, ID={uid}")
-            self.ack_received_flag = True
-        else:
-            self.serial_thread_log_message('ALARM', f"⚠️ ACK ricevuto ma non atteso o ID diverso: {uid}")
-    
-    @staticmethod
-    def is_number(s):
-        try:
-            float(s)
-            return True
-        except ValueError:
-            return False
-        
-    def serial_thread_log_message(self, error_type, message):
-        """
-        Logs a message to a log file named with the current date inside the Log folder.
-        Format: [ERROR_TYPE] Message @ Timestamp
-
-        Args:
-            error_type (str): The type of error (e.g., 'INFO', 'WARNING', 'ERROR').
-            message (str): The message to log.
-        """
-        print(message)
-        current_date = datetime.now().strftime('%Y-%m-%d')
-        log_file = os.path.join(self.serial_thread_log_folder_path, f"log_{current_date}.txt")
-
-        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-
-        append_text_safe(log_file, f"[{error_type}] {message} @ {timestamp}\n")
-        '''
-        OLD VERSION FOR JSON FORMAT
-        """
-        Logs a message to a log file named with the current date inside the Log folder in plain text format with sections.
-
-        Args:
-            error_type (str): The type of error (e.g., 'INFO', 'WARNING', 'ERROR').
-            message (str): The message to log.
-        """
-        print(message)
-        current_date = datetime.now().strftime('%Y-%m-%d')
-        log_file = os.path.join(self.serial_thread_log_folder_path, f"log_{current_date}.txt")
-        
-        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        
-        with open(log_file, 'a') as file:
-            file.write(f"--- Log Entry ---\n")
-            file.write(f"Timestamp: {timestamp}\n")
-            file.write(f"Error Type: {error_type}\n")
-            file.write(f"Message: {message}\n")
-            file.write(f"-----------------\n\n")
-        '''
+    def stop(self):
+        self.running = False
+        if self.is_alive():
+            self.join(timeout=4)
 
 
 class MainSoftwareThread(threading.Thread):
@@ -898,10 +770,22 @@ class MainSoftwareThread(threading.Thread):
         super().__init__()
         self.initialization_from_GUI_completed = False
         self.running = True
+        self._events = queue.Queue(maxsize=256)
+        self._storage = queue.Queue(maxsize=256)
+        self._storage_worker = threading.Thread(target=self._storage_loop, name="StatisticsWriter", daemon=True)
+        self._parameters_dirty_at = None
+        self._last_telemetry = None
+        self._last_state_refresh = 0.0
+        self._last_pid_diagnostic = 0.0
+        self._last_health = {}
+        self._last_telemetry_values = {}
+        self._last_stale_log = False
+        self._motor_reset_requested = False
         self.serial_thread = SerialThread()
-        self.serial_thread.data_received.connect(self.process_serial_data)
-        self.serial_thread.board_reset_detected.connect(self.handle_board_reset)
-        self.serial_thread.comms_loss_detected.connect(self.handle_comms_loss)
+        self.serial_thread.data_received.connect(lambda data: self.post_event(self.process_serial_data, data))
+        self.serial_thread.board_reset_detected.connect(lambda: self.post_event(self.handle_board_reset))
+        self.serial_thread.comms_loss_detected.connect(lambda info: self.post_event(self.handle_comms_loss, info))
+        self.serial_thread.connection_lost.connect(lambda: self.post_event(self.handle_connection_lost))
         self.current_data = []  # Holds the most recent data received from SerialThread
         
         self._last_today = date.today()
@@ -917,7 +801,7 @@ class MainSoftwareThread(threading.Thread):
         self.last_saving_time_generalPurposeSaving = datetime.now()
         self.arduino_readings_timestamp  = time.time() # per ricordarmi l'istante di tempo in cui arduino manda i dati
         
-        self.command_list = [] # List to hold the pending commands
+        # Outgoing commands are coalesced in SerialThread.
         
         # Incubation Days statistics
         self.incubation_start_date = None 
@@ -972,11 +856,16 @@ class MainSoftwareThread(threading.Thread):
         # ripetuto periodicamente anche a valore invariato: vedi process_serial_data.
         self.last_pwm_sent = 0.0
         self._last_pwm_sent_time = 0.0   # 0.0 -> il primo invio parte subito
-        self.PWM_RESEND_INTERVAL_SEC = 5.0
+        self.PWM_RESEND_INTERVAL_SEC = 10.0
+        self.PWM_MIN_SEND_INTERVAL_SEC = 5.0
+        self.PWM_DELTA_THRESHOLD = 0.03
+        self.STATE_RESEND_INTERVAL_SEC = 30.0
+        self.TELEMETRY_TIMEOUT_SEC = 5.0
+        self.PID_DIAGNOSTIC_INTERVAL_SEC = 10.0
         self._last_fan_refresh_time = 0.0
         # Livello acqua sotto il minimo: l'umidificatore viene comandato OFF (il firmware
         # lo impone comunque; qui si tiene allineato quello che il PC crede di aver acceso).
-        self._water_lockout = False
+        self._water_lockout = True
         self.WATER_LOCKOUT_RESUME_MARGIN_KG = 0.1
 
         # Riallineamento dopo un riavvio della scheda: vedi handle_board_reset
@@ -1105,42 +994,80 @@ class MainSoftwareThread(threading.Thread):
         self.parameters = {} # dictionary storing all parameters in program memory
         self._load_all_parameters() # loading already existing parameters in the file
 
-    def run(self):   
-        self.write_log_section_header()
-        self.main_software_thread_log_message('INFO', f"Starting serial Thread")
-        # Start the SerialThread
-        self.serial_thread.start()
-        
-        while not self.serial_thread.serial_thread_ready_to_go:
-            pass
-        self.main_software_thread_log_message('INFO', f"Serial Thread started, waiting for GUI initialization")
+    def post_event(self, fn, *args):
+        try:
+            self._events.put_nowait((fn, args))
+        except queue.Full:
+            # Drop telemetry/requests rather than block the serial thread.
+            # The local firmware independently times out and enforces safety.
+            self.main_software_thread_log_message("WARNING", "Control event queue full", True)
 
-        # prima di far partire il loop provo già a settare i paramteri corretti
-        while not self.initialization_from_GUI_completed:
-            pass
-         #1x volta, inizializzatione dei paramteri da file
-         # Initializing parameters from file:
+    def _storage_loop(self):
+        while True:
+            fn, args = self._storage.get()
+            try:
+                fn(*args)
+            except Exception as exc:
+                self.main_software_thread_log_message("ERROR", f"Storage error: {exc!r}")
+            finally:
+                self._storage.task_done()
+
+    def _submit_storage(self, fn, *args):
+        try:
+            self._storage.put_nowait((fn, args))
+            return True
+        except queue.Full:
+            self.main_software_thread_log_message("WARNING", "Storage queue full; sample skipped")
+            return False
+
+    def run(self):
+        self.write_log_section_header()
+        self._storage_worker.start()
         self.parameters_initialization_from_file()
         self.backup_parameters_file()
-        self.main_software_thread_log_message('INFO', f"GUI initialization completed: loading parameters from file is done. Now the program starts!")
-
-        # Primo messaggio di segnalazione: la macchina è in funzione, avvio avvenuto correttamente.
-        self.signal_normal_operation("Macchina avviata correttamente: normal operation.")
-
-        while self.running:         
-            if self.command_list:
-                for cmd, value in self.command_list:
-                    self.serial_thread.add_command(cmd, value)
-                    if cmd != "ALIVE":
-                        self.main_software_thread_log_message('INFO', f"Added commad to serial thread queue: {cmd}, {value}")
-                    else:
-                        self.main_software_thread_log_message('INFO', f"Added commad to serial thread queue: {cmd}, {value},", True) # suppress terminal print
-                self.command_list.clear()
-                
+        self.serial_thread.start()
+        self.signal_normal_operation("Control task initialized; waiting for valid Arduino telemetry.")
+        self._resend_states(force_safe=True)
+        next_alive = 0.0
+        while self.running:
+            # One owner of control state. Serial and WebBridge only post events.
+            for _ in range(64):
+                try:
+                    fn, args = self._events.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    fn(*args)
+                except Exception as exc:
+                    self.main_software_thread_log_message("ERROR", f"Control event: {exc!r}")
+                    self._safe_outputs()
+                finally:
+                    self._events.task_done()
+            now = time.monotonic()
+            stale = self._last_telemetry is None or now-self._last_telemetry > self.TELEMETRY_TIMEOUT_SEC
+            if stale and not self._last_stale_log:
+                self._last_stale_log = True
+                self._safe_outputs()
+                self.main_software_thread_log_message("WARNING", "Telemetry missing/stale: outputs OFF")
+            elif not stale and self._last_stale_log:
+                self._last_stale_log = False
+                self.main_software_thread_log_message("INFO", "Telemetry restored")
+                self._last_state_refresh = 0
+            if now >= next_alive:
+                next_alive = now + 1.5
+                self.alive_to_arduino_state = not self.alive_to_arduino_state
+                self.queue_command("ALIVE", self.alive_to_arduino_state)
+            if now-self._last_state_refresh >= self.STATE_RESEND_INTERVAL_SEC:
+                self._resend_states(force_safe=stale)
+            if self._parameters_dirty_at is not None and now-self._parameters_dirty_at >= 2.0:
+                if self._save_all_parameters():
+                    self._parameters_dirty_at = None
             # parte che gira periodica, quindi ci metto la gestione del motore siccome deve funzionare periodicamente per il timer.
-            self.eggTurnerMotor.update()
+            # No automatic motion when feedback is stale or firmware reports a fault.
+            if self._last_telemetry is not None and not stale and not self._last_health.get("MFLT"):
+                self.eggTurnerMotor.update()
             
-            if self.eggTurnerMotor.getNewCommand() is not None: # checking if there's a command
+            if not stale and self.eggTurnerMotor.getNewCommand() is not None: # checking if there's a command
                 self.main_software_thread_log_message('INFO', f"Processing command: {self.eggTurnerMotor.getNewCommand()}")
                 
                 if (self.eggTurnerMotor.getNewCommand() == "automatic_CCW_rotation_direction"
@@ -1175,21 +1102,6 @@ class MainSoftwareThread(threading.Thread):
                 
                 self.eggTurnerMotor.resetUpdateMotorData()
             
-            # GESTIONE DELL'ALIVE BIT verso arduino
-            if (time.time() - self.last_alive_to_arduino_time) >= self.alive_to_arduino_time_interval_sec:
-                self.last_alive_to_arduino_time = time.time()
-                self.alive_to_arduino_state = not self.alive_to_arduino_state
-                self.queue_command("ALIVE", self.alive_to_arduino_state)
-
-            # Rinvio periodico del duty ventole (come PWM01): se il firmware le ha spente
-            # per una perdita di comunicazione, o il comando è andato perso, la scheda si
-            # riallinea entro pochi secondi invece di restare ferma finché non si tocca il valore.
-            if (time.time() - self._last_fan_refresh_time) >= self.PWM_RESEND_INTERVAL_SEC:
-                self._last_fan_refresh_time = time.time()
-                self.queue_command("FAN01", round(self.fan_speed_percent / 100.0, 3))
-                # livello minimo acqua (kg -> g) per l'interblocco umidificatore del firmware
-                self.queue_command("WMIN01", int(round(self.whc.get_lower_limit() * 1000)))
-                
             # statistiche giorni di incubata - controllo dei giorni passati
             # if time or cambia start date or cambia duration
             today = date.today()
@@ -1204,8 +1116,57 @@ class MainSoftwareThread(threading.Thread):
                 self._last_today = today                    
                 self.update_incubation_state()
               
-            time.sleep(0.1)
-            
+            time.sleep(0.05)
+        # One final snapshot, then bounded drain.
+        self._safe_outputs()
+        if self._parameters_dirty_at is not None:
+            self._save_all_parameters()
+        deadline = time.monotonic()+3
+        while self._storage.unfinished_tasks and time.monotonic()<deadline:
+            time.sleep(0.05)
+
+    def _safe_outputs(self):
+        self.pid_temperature.reset_after_fault()
+        self.pwm = 0.0
+        self.last_pwm_sent = 0.0
+        self._last_pwm_sent_time = 0.0
+        self._debounced_heater_output_thc = False
+        self._debounced_heater_output_hhc = False
+        self._debounced_heater_output_whc = False
+        for name in ("thc","hhc","whc"):
+            setattr(self,"_last_output_state_"+name,None)
+            setattr(self,"_last_output_change_time_"+name,None)
+        self.eggTurnerMotor.new_command = None
+        self.eggTurnerMotor.main_state = "INITIALIZATION"
+        self.eggTurnerMotor.rotation_state = "not_defined"
+        self.eggTurnerMotor.acknowledge_from_external = None
+        self.eggTurnerMotor.force_change_rotation_flag = False
+        self.eggTurnerMotor.stop_command = False
+        self.eggTurnerMotor.manual_state = "WAITING_FOR_COMMAND"
+        for key in self.eggTurnerMotor.buttons: self.eggTurnerMotor.buttons[key] = False
+        for tag, v in (("PWM01",0.0),("HTR01",False),("HUMER01",False),("ELV01",False),("STPR01","STOP")):
+            self.queue_command(tag, v)
+
+    def _resend_states(self, force_safe=False):
+        self._last_state_refresh = time.monotonic()
+        self.queue_command("FAN01", round(self.fan_speed_percent/100.0,3))
+        self.queue_command("WMIN01", int(round(self.whc.get_lower_limit()*1000)))
+        self.queue_command("WMAX01", int(round(self.whc.get_upper_limit()*1000)))
+        if force_safe:
+            self._safe_outputs()
+        else:
+            if not self.pid_temperature_is_activated:
+                self.queue_command("HTR01", bool(self._debounced_heater_output_thc))
+            self.queue_command("HUMER01", bool(self._debounced_heater_output_hhc))
+            self.queue_command("ELV01", bool(self._debounced_heater_output_whc))
+            # PWM has its own 10 s refresh / 30 s firmware lease.
+
+    def handle_connection_lost(self):
+        self._last_telemetry = None
+        self._last_health = {}
+        self._safe_outputs()
+        self._last_state_refresh = 0
+
     def update_incubation_state(self, today=None):  # type: (date) -> None
         """
         Aggiorna:
@@ -1268,7 +1229,7 @@ class MainSoftwareThread(threading.Thread):
         #print(sensor_data)
         for sensor, value in sensor_data.items():
             # Verifica se il valore è un errore
-            if any(abs(value - iv) < self.THRESHOLD for iv in self.INVALID_VALUES) or not (self.VALID_RANGE_TEMPERATURE[0] <= value <= self.VALID_RANGE_TEMPERATURE[1]):
+            if value is None or not math.isfinite(value) or any(abs(value - iv) < self.THRESHOLD for iv in self.INVALID_VALUES) or not (self.VALID_RANGE_TEMPERATURE[0] <= value <= self.VALID_RANGE_TEMPERATURE[1]):
                 # Se è un nuovo errore, aggiorna il contatore e salva il timestamp
                 if sensor not in self.error_timestamps:
                     self.error_timestamps[sensor] = current_time
@@ -1303,7 +1264,7 @@ class MainSoftwareThread(threading.Thread):
 
         return [
             temp for temp in temperatures
-            if not any(abs(temp - iv) < self.THRESHOLD for iv in self.INVALID_VALUES)
+            if temp is not None and math.isfinite(temp) and not any(abs(temp - iv) < self.THRESHOLD for iv in self.INVALID_VALUES)
             and self.VALID_RANGE_TEMPERATURE[0] <= temp <= self.VALID_RANGE_TEMPERATURE[1]
         ]
 
@@ -1328,7 +1289,7 @@ class MainSoftwareThread(threading.Thread):
         ]
             
     def queue_command(self, cmd, value):
-        self.command_list.append((cmd, value))
+        self.serial_thread.add_command(cmd, value)
 
     def send_machine_signal(self, signal_type):
         """
@@ -1387,77 +1348,50 @@ class MainSoftwareThread(threading.Thread):
                    "ripartita. Possibile blocco temporaneo del Raspberry.")
         self.main_software_thread_log_message('ALARM', testo)
         self._emit_machine_message(MACHINE_SIGNAL_ALARM, testo)
+        self._last_state_refresh=0.0
+        self._last_pwm_sent_time=0.0
 
     def handle_board_reset(self):
-        """
-        Chiamata quando Arduino segnala un riavvio (tag BOOT).
-
-        Dopo un reset la scheda è tornata a riposo: setup() rimette tutti i relè a
-        LOW e la globale u_cmd a 0.0. Senza questo riallineamento il PC resterebbe
-        convinto di avere gli attuatori nello stato precedente e - non inviando
-        comandi a valore invariato - non li ripristinerebbe mai.
-
-        ATTENZIONE all'anello di retroazione: se è proprio il comando che stiamo
-        ripristinando a far riavviare la scheda, il ripristino diventa un ciclo
-        infinito (riavvio -> rinvio -> riavvio) che martella l'Arduino decine di
-        volte al secondo. Perciò il riallineamento è limitato in frequenza e, se i
-        riavvii continuano, il relè del riscaldatore smette di essere ripristinato.
-        """
-        now_reset = time.time()
-
-        # Finestra scorrevole per riconoscere un crash loop
-        if (now_reset - self._board_reset_window_start) > self.BOARD_RESET_WINDOW_SEC:
-            self._board_reset_window_start = now_reset
-            self._board_reset_count = 0
-        self._board_reset_count += 1
-
-        if (now_reset - self._last_board_resync_time) < self.BOARD_RESYNC_MIN_INTERVAL_SEC:
-            return
-        self._last_board_resync_time = now_reset
-
-        heater_relay_is_suspect = self._board_reset_count >= self.BOARD_RESET_LOOP_THRESHOLD
-
-        self.main_software_thread_log_message(
-            'ALARM',
-            f"⚠️ Arduino riavviato ({self._board_reset_count} riavvii negli ultimi "
-            f"{self.BOARD_RESET_WINDOW_SEC:.0f} s): rinvio dello stato degli attuatori")
-
-        if self.pid_temperature_is_activated:
-            # In modo PID scalda l'SSR: il relè 1 resta spento di proposito.
-            self.queue_command("PWM01", self.pwm)
-            self.last_pwm_sent = self.pwm
-            self._last_pwm_sent_time = now_reset
-        elif self._debounced_heater_output_thc is not None:
-            if heater_relay_is_suspect and self._debounced_heater_output_thc:
-                self.main_software_thread_log_message(
-                    'CRITICAL',
-                    "⛔ Riavvii ripetuti: il comando HTR01 True sembra essere la causa. "
-                    "Ripristino del relè riscaldatore SOSPESO per non alimentare il ciclo "
-                    "di riavvii. Riscaldatore considerato SPENTO.")
-                self._debounced_heater_output_thc = False
-                self._last_output_state_thc = False
-            else:
-                self.queue_command("HTR01", self._debounced_heater_output_thc)
-
-        if self._debounced_heater_output_hhc is not None:
-            self.queue_command("HUMER01", self._debounced_heater_output_hhc)
-        if self._debounced_heater_output_whc is not None:
-            self.queue_command("ELV01", self._debounced_heater_output_whc)
-
-        # Le ventole non dipendono dal riscaldatore: setup() le rimette a 0 su
-        # ogni riavvio, quindi vanno riallineate a prescindere dal ramo sopra.
-        self.queue_command("FAN01", round(self.fan_speed_percent / 100.0, 3))
-        self.queue_command("WMIN01", int(round(self.whc.get_lower_limit() * 1000)))
+        self._last_telemetry = None
+        self._last_health = {}
+        self._safe_outputs()
+        # Preserve live configuration, never blindly restore heat/motor commands.
+        self._resend_states(force_safe=False)
+        self._last_state_refresh = 0.0
+        self.eggTurnerMotor.main_state = "INITIALIZATION"
+        self.eggTurnerMotor.acknowledge_from_external = None
+        self.main_software_thread_log_message("INFO", "Board connected/restarted; safe resync")
 
     def stop(self):
         self.running = False
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(timeout=5)
         self.serial_thread.stop()
-        self.serial_thread.join()
-        
+        flush_file_writes()
+
     def handle_button_click(self, button_name):
         self.main_software_thread_log_message('INFO', f"[MainSoftwareThread] Processing button {button_name}")
         self.current_button = button_name
+        if button_name == "resetMotorFault_btn":
+            self.queue_command("STPR01", "STOP")
+            self.queue_command("MRESET", True)
+            self.eggTurnerMotor.main_state = "INITIALIZATION"
+            self.eggTurnerMotor.rotation_state = "not_defined"
+            self.eggTurnerMotor.alarm_triggered = False
+            self.eggTurnerMotor.new_command = None
+            self.eggTurnerMotor.stop_command = False
+            for key in self.eggTurnerMotor.buttons:
+                self.eggTurnerMotor.buttons[key] = False
+            return
         
+        if button_name == "resetValveFault_btn":
+            self.whc.set_control_mode("forceOFF")
+            self.queue_command("ELV01", False)
+            self.queue_command("VRESET", True)
+            self._debounced_heater_output_whc=False
+            self.update_radio_button_exclusive.emit("evalveOFF_radioBtn", True)
+            return
+
         if self.current_button == "forceEggsTurn_motor_btn":
             self.eggTurnerMotor.forceEggsRotation()
         
@@ -1624,6 +1558,19 @@ class MainSoftwareThread(threading.Thread):
         return sys.executable
         
     def handle_float_spinBox_value(self, spinbox_name, value):
+        if not isinstance(spinbox_name, str) or not math.isfinite(value):
+            return
+        if spinbox_name in ("setPointTemperature_PID_spinBox","maxHysteresisValue_temperature_spinBox",
+                            "minHysteresisValue_temperature_spinBox"):
+            value = max(5.0, min(40.0, value))
+        elif "waterLevelControl_spinBox" in spinbox_name:
+            value = max(0.0, min(5.0, value))
+        elif "HysteresisValue_humidity_spinBox" in spinbox_name:
+            value = max(0.0, min(100.0, value))
+        elif spinbox_name == "rotation_interval_spinBox":
+            value = max(1.0, min(1440.0, value))
+        elif spinbox_name in ("Kp_spinBox","Ki_spinBox","Kd_spinBox"):
+            value = max(0.0, min(10000.0, value))
         rounded_value = round(value, 1)
         self.main_software_thread_log_message('INFO', f"[MainSoftwareThread] Processing spinbox {spinbox_name} of value: {rounded_value} ({type(rounded_value)})")
         self.spinbox_values[spinbox_name] = rounded_value       
@@ -1711,7 +1658,8 @@ class MainSoftwareThread(threading.Thread):
             # serbatoio (e lo stato inviato a un browser che si ricollega) restano
             # ferme al valore caricato all'avvio da parameters.json.
             self.update_spinbox_value.emit("maxHysteresisValue_waterLevelControl_spinBox", rounded_value)
-
+            self.queue_command("WMAX01", int(round(self.whc.get_upper_limit()*1000)))
+            self.queue_command("WMIN01", int(round(self.whc.get_lower_limit()*1000)))
 
         elif spinbox_name == "minHysteresisValue_waterLevelControl_spinBox":
             if rounded_value >= self.whc.get_upper_limit():
@@ -1726,7 +1674,8 @@ class MainSoftwareThread(threading.Thread):
                 self.save_parameter('WATER_LEVEL_CONTROL_HYSTERESIS_CONTROLLER_LOWER_LIMIT', rounded_value)
             # Eco verso la view (vedi nota sul limite massimo qui sopra)
             self.update_spinbox_value.emit("minHysteresisValue_waterLevelControl_spinBox", rounded_value)
-
+            self.queue_command("WMIN01", int(round(self.whc.get_lower_limit()*1000)))
+            self.queue_command("WMAX01", int(round(self.whc.get_upper_limit()*1000)))
 
         elif spinbox_name == "setPointTemperature_PID_spinBox":
             self.pid_temperature.set_reference_value(rounded_value)
@@ -1847,15 +1796,28 @@ class MainSoftwareThread(threading.Thread):
             self.update_incubation_state()
             
     def handle_radio_button_toggle(self, value_name, value):
+        if value_name.endswith("_radioBtn") and not value:
+            return
         if value_name == "heaterOFF_radioBtn":
+            self.pid_temperature.set_control_mode("forceOFF")
+            self.pwm=0.0
+            self.queue_command("PWM01",0.0)
+            self.queue_command("HTR01",False)
+            self._debounced_heater_output_thc=False
+            self.last_pwm_sent=0.0
+            self._last_pwm_sent_time=time.monotonic()
             self.thc.set_control_mode("forceOFF")
         if value_name == "heaterAUTO_radioBtn":
             self.thc.set_control_mode("AUTO")
+            self.pid_temperature.set_control_mode("AUTO")
         if value_name == "heaterON_radioBtn":
             self.thc.set_control_mode("forceON")
+            self.pid_temperature.set_control_mode("forceON")
             
         if value_name == "humidifierOFF_radioBtn":
             self.hhc.set_control_mode("forceOFF")
+            self.queue_command("HUMER01",False)
+            self._debounced_heater_output_hhc=False
         if value_name == "humidifierAUTO_radioBtn":
             self.hhc.set_control_mode("AUTO")
         if value_name == "humidifierON_radioBtn":
@@ -1863,6 +1825,8 @@ class MainSoftwareThread(threading.Thread):
             
         if value_name == "evalveOFF_radioBtn":
             self.whc.set_control_mode("forceOFF")
+            self.queue_command("ELV01",False)
+            self._debounced_heater_output_whc=False
         if value_name == "evalveAUTO_radioBtn":
             self.whc.set_control_mode("AUTO")
         if value_name == "evalveON_radioBtn":
@@ -1878,6 +1842,9 @@ class MainSoftwareThread(threading.Thread):
             
         if value_name == "hysteresisActive_radioBtn":
             self.pid_temperature_is_activated = False
+            self.queue_command("PWM01",0.0)
+            self.pwm=0.0
+            self.pid_temperature.reset_after_fault()
             self.save_parameter('PID_HEATING_MODE_IS_SELECTED', self.pid_temperature_is_activated)
             # Il relè torna a seguire il controllore: dimentico lo stato "già inviato"
             # e sblocco il debounce, così il prossimo ciclo riallinea l'attuatore.
@@ -1886,6 +1853,8 @@ class MainSoftwareThread(threading.Thread):
 
         if value_name == "PIDActive_radioBtn":
             self.pid_temperature_is_activated = True
+            self.pid_temperature.reset_after_fault()
+            self._last_pwm_sent_time=0.0
             self.save_parameter('PID_HEATING_MODE_IS_SELECTED', self.pid_temperature_is_activated)
             # Da qui in poi HTR01 non viene più inviato (vedi process_serial_data):
             # spengo il relè una volta sola, altrimenti resterebbe acceso all'infinito.
@@ -1893,427 +1862,163 @@ class MainSoftwareThread(threading.Thread):
             self._debounced_heater_output_thc = False
             
             
-    def process_serial_data(self, new_data):
-        arduino_time_difference = time.time() - self.arduino_readings_timestamp
-        self.arduino_readings_timestamp = time.time()
-        # Convert to milliseconds and format without commas
-        ms = int(arduino_time_difference * 1000)
-        self.main_software_thread_log_message('INFO', f"Data from serial now! Time passed wrt previous data: {ms} ms", True) # suppress terminal print
-        
-        self.current_data = new_data
-        #print(new_data)
-        # [{'TMP01': 19.5}, {'TMP02': 19.1}, {'TMP03': 19.8}, {'TMP04': 20.1}, {'HUM01': 19.5}, {'HTP01': 19.5}]
-        # Extract data into specific categories - questi che seguono sono tutti dictionaries
-        current_temperatures = {k: v for d in new_data for k, v in d.items() if k.startswith("TMP")} # {'TMP01': 22.3, 'TMP02': 22.2, 'TMP03': 22.3, 'TMP04': 22.4}
-        current_humidities = {k: v for d in new_data for k, v in d.items() if k.startswith("HUM")}
-        current_humidities_temperatures = {k: v for d in new_data for k, v in d.items() if k.startswith("HTP")}
-        current_inductors_feedbacks = {k: v for d in new_data for k, v in d.items() if k.startswith("IND")} #{'IND_CCW': 1, 'IND_CW': 1}
-        current_external_temperature = {k: v for d in new_data for k, v in d.items() if k.startswith("EXTT")} #{'EXTT': 25.2}
-        current_weight = {k: v for d in new_data for k, v in d.items() if k.startswith("WGT")} 
-        
-        '''
-        Mi dimentico sempre il formato dei dati, ecco un print:
-        #print(list(current_temperatures.values()))  [11.9, 11.6, 11.3, 11.1]
-        #print(current_temperatures) {'TMP01': 11.9, 'TMP02': 11.6, 'TMP03': 11.3, 'TMP04': 11.1}
-        #print(type(current_temperatures)) <class 'dict'>
-        '''
-        
-        
-        # TEMPERATURE CONTROLLER SECTION
-        # faccio l'update qui: ogni votla che arrivano dati nuovi li elaboro, anche nel controllore
-        # al controllore di temperatura passo solo temperature filtrate, ovvero i valori dentro il range di temperatura corretto
-        
-        '''
-            Un frame seriale può non contenere alcuna lettura di temperatura: Arduino
-            accoda gli eventi degli induttori (<IND_CW,1>/<IND_CCW,1>) in qualunque
-            iterazione del loop, mentre il blocco sensori lo aggiunge solo quando la
-            conversione dei DS18B20 è pronta. Il risultato è un frame tipo @<IND_CW, 1>#
-            con current_temperatures vuoto.
+    def _set_output_request(self, tag, request, short_name, now):
+        """OFF immediate; ON after at least one second of stable demand."""
+        attr="_debounced_heater_output_"+short_name
+        state="_last_output_state_"+short_name
+        changed="_last_output_change_time_"+short_name
+        request=bool(request)
+        if request != getattr(self,state):
+            setattr(self,state,request)
+            setattr(self,changed,now)
+        if request and now-(getattr(self,changed) or now)<self._debounce_duration:
+            return
+        if request != getattr(self,attr):
+            setattr(self,attr,request)
+            self.queue_command(tag,request)
+            self.main_software_thread_log_message("INFO",f"{tag} request: {request}",True)
 
-            ATTENZIONE alla distinzione, perché i due casi richiedono reazioni opposte:
-              - nessuna temperatura NEL FRAME  -> frame parziale, NON è un guasto:
-                i controllori non vanno aggiornati, l'attuazione resta com'è
-              - temperature presenti ma tutte fuori range -> guasto sensori:
-                si spegne l'attuatore, esattamente come prima
-
-            Senza questa distinzione ogni evento induttore faceva passare una lista
-            vuota ai controllori, che la interpretano come guasto e spengono l'uscita
-            (ramo forceOFF del PID e "if not values" di HysteresisController), con
-            comandi spuri all'attuatore (PWM a 0 e ritorno a 1.0 un secondo dopo).
-        '''
-        temperatures_in_frame = bool(current_temperatures)
-
-        filtered_temperatures = self.filter_temperatures(list(current_temperatures.values()))
-        if temperatures_in_frame and not filtered_temperatures:
-            self.main_software_thread_log_message('WARNING', 'filtered_temperature list is empty! fault in the sensors')
-
-        if self.pid_temperature_is_activated and temperatures_in_frame:
-            # === PID Controller with Automatic Timing === #
-            # nel caso di controllo ad isteresi avevo fatto tutto internamente...ma qui PID rimane general purpose. Il setpoint è uno e calcolato fuori dal PID.
-
-            # Ensure values is a list for consistency
-            if not isinstance(filtered_temperatures, list):
-                _values = [filtered_temperatures]
+    def process_serial_data(self, data):
+        # Full, CRC-validated telemetry. No stale queued samples may drive outputs.
+        now = time.monotonic()
+        if now-data.get("_received_at",0)>self.TELEMETRY_TIMEOUT_SEC:
+            return
+        self._last_telemetry = data["_received_at"]
+        self._last_telemetry_values = data
+        temps = {f"TMP{i:02}": data.get(f"TMP{i:02}") for i in range(1,5)}
+        filtered = self.filter_temperatures(list(temps.values()))
+        self.check_errors(temps)
+        def finite_in(v, low, high):
+            return v is not None and math.isfinite(v) and low<=v<=high
+        hum = data.get("HUM01")
+        ext = data.get("EXTT")
+        htp = data.get("HTP01")
+        weight_g = data.get("WGT01")
+        weight_valid = data.get("WOK")==1 and finite_in(weight_g,0,5500) and finite_in(data.get("WAGE"),0,75)
+        weight = weight_g/1000 if weight_valid else None
+        self._water_lockout = data.get("WINT")!=0 or not weight_valid
+        thermal_ok = len(filtered)>=2 and data.get("TINT")==0
+        heat_allowed = thermal_ok and data.get("HINT")==0 and (data.get("FOUT") or 0)>=500
+        # Local Arduino interlocks independently enforce the same immediate OFF.
+        if filtered:
+            self.thc.update(filtered)
+        else:
+            self.thc.update([])
+        if self.pid_temperature_is_activated:
+            if heat_allowed:
+                if finite_in(ext, -40, 80):
+                    self.pid_temperature.update_ambient(ext)
+                self.pid_temperature.update(sum(filtered)/len(filtered), self.Ts*0.85)
+                self.pwm = self.pid_temperature.get_normalized_output()
             else:
-                _values = filtered_temperatures
-            
-            if not _values:
-                self.pid_temperature.set_control_mode("forceOFF") # FOR SAFETY!! no values in input, means no good temperatures are passed, then OFF the actuator
-                _mean_value = 0.0 # va popolato comuque! perché viene usato dopo...
-            else:   
-                self.pid_temperature.set_control_mode("AUTO")                    
-                _mean_value = round(sum(_values) / len(_values), 1) # Calculate the mean of the values
-
-            ext_temp = current_external_temperature.get("EXTT")
-            if ext_temp is not None:
-                self.pid_temperature.update_ambient(ext_temp)
-                
-            updated = self.pid_temperature.update(current_value_loc=_mean_value, dt_threshold=self.Ts)
-            if updated:
-                """
-                    Ricorda che se per qualche motivo il PID è settato forceOFF ok, _mean_value non verrà aggiornato, ma la classe del PID non considera più quel valore, perché
-                    forza a 0 l'uscita e fa return diretto.
-                    # PID update will only actually compute if at least dt_threshold seconds have passed since the last update. This method returns True when update is done
-                    In questo modo abbiamo un comando mandato verso arduino una volta ogni 2 secondi. SIcuramente sufficiente per calcolare correttametne l'output, considerando le dinamiche di temperatura
-                """
-                # Arduino-friendly PWM value
-                #self.pwm = self.pid_temperature.get_output_for_arduino() #[0..255]
-                self.pwm = self.pid_temperature.get_normalized_output() #[0..1]
-                '''
-                print(
-                      f"Kp {self.pid_temperature.kp}"  
-                      f" Ki {self.pid_temperature.ki}"
-                      f" Integral action: {self.pid_temperature.integral}"  
-                      f" Output: {self.pid_temperature.output}"
-                      f" ff: {self.pid_temperature.ff}"                      
-                      )
-                '''
-                #print(f"{self.pwm}")
-
-            PWM_DELTA_THRESHOLD = 0.005   # soglia di variazione minima - robustezza alla variazione per i FLOAT
-
-            '''
-                Il comando non va inviato SOLO quando cambia: u_cmd sull'Arduino è una
-                variabile globale che un riavvio della scheda riporta a 0.0. Con il PID
-                in saturazione (uscita ferma a 1.0) il comando non cambiava mai, quindi
-                dopo un reset il riscaldatore restava spento all'infinito mentre l'interfaccia
-                continuava a mostrare duty 100%. Il rinvio periodico riallinea la scheda
-                e alimenta il failsafe FAILSAFE_MS lato firmware (se non arrivano comandi
-                per 30 s l'Arduino azzera l'uscita da solo).
-            '''
-            now_pwm = time.time()
-            pwm_value_changed = abs(self.pwm - self.last_pwm_sent) >= PWM_DELTA_THRESHOLD
-            pwm_refresh_due = (now_pwm - self._last_pwm_sent_time) >= self.PWM_RESEND_INTERVAL_SEC
-
-            if pwm_value_changed or pwm_refresh_due:
+                self.pid_temperature.reset_after_fault()
+                self.pwm = 0.0
+            elapsed = now-self._last_pwm_sent_time
+            immediate_off = self.pwm==0 and self.last_pwm_sent!=0
+            if (immediate_off or elapsed>=self.PWM_RESEND_INTERVAL_SEC or
+                (elapsed>=self.PWM_MIN_SEND_INTERVAL_SEC and abs(self.pwm-self.last_pwm_sent)>=self.PWM_DELTA_THRESHOLD)):
                 self.queue_command("PWM01", self.pwm)
-                self.main_software_thread_log_message(
-                    'INFO',
-                    f"⚙️ Heater PWM value sent: {self.pwm}" if pwm_value_changed
-                    else f"⚙️ Heater PWM refresh: {self.pwm}",
-                    not pwm_value_changed  # il refresh periodico non sporca il terminale
-                )
                 self.last_pwm_sent = self.pwm
-                self._last_pwm_sent_time = now_pwm
-            '''
-            # in questo modo inviamo ad Arduino un comando al secondo....dovrebbe essere ok da gestire.
-            self.queue_command("PWM01", self.pwm)
-            self.main_software_thread_log_message('INFO', f"⚙️ Heater PWM value sent: {self.pwm}")
-            '''
+                self._last_pwm_sent_time = now
+        # Hysteresis heat is only enabled when PID is NOT selected; no relay excitation in PID.
+        if not self.pid_temperature_is_activated:
+            requested = self.thc.get_output_control() and heat_allowed
+            self._set_output_request("HTR01", requested, "thc", now)
+        # Humidity and water: invalid/stale data means OFF, including manual modes.
+        humidity_valid = finite_in(hum,0,100)
+        self.hhc.update([hum] if humidity_valid else [])
+        if humidity_valid:
+            self.check_humidity_low_alarm(hum)
+        else:
+            self._humidity_below_threshold_since=None
+        self.whc.update([weight] if weight_valid else [])
+        # Use cached HX711 value only while validity/age are good.
+        humidity_request = bool(humidity_valid and not self._water_lockout and self.hhc.get_output_control())
+        valve_request = bool(weight_valid and self.whc.get_output_control() and not data.get("VFLT") and
+                             weight < self.whc.get_upper_limit() and
+                             self.whc.get_lower_limit()<self.whc.get_upper_limit())
+        # Firmware timeout latch is cleared only by a dedicated operator command.
+        self._set_output_request("HUMER01",humidity_request,"hhc",now)
+        self._set_output_request("ELV01",valve_request,"whc",now)
 
-        # === Hysteresis temperature controller is active === #
-        ''' NOTA: lui cicla sempre!
-        1) perché così a video vedo cosa farebbe lui/vedo la sua temperatura di controllo aggiornarsi col valore medio
-        2) posso usare i comandi di force ON/OFF, utile questa cosa per fare l'identificazione del modello termico dell'incubatrice 
-            (a patto di attivare PID + cablare heater sull'uscita del RELE' e non dell'SSR)
-            2.1) questo mi permette di loggare nel file quando va/non va il riscaldatore e quindi fare opportuna identificazione del modello
-        '''
-        if temperatures_in_frame:
-            self.thc.update(filtered_temperatures)
-        # NB: il debounce qui sotto legge thc.get_output_control(): saltando l'update
-        # l'uscita resta invariata, quindi non parte nessun comando HTR01 spurio.
-        #print(list(current_temperatures.values()))  [11.9, 11.6, 11.3, 11.1]
-        #print(current_temperatures) {'TMP01': 11.9, 'TMP02': 11.6, 'TMP03': 11.3, 'TMP04': 11.1}
-        #print(type(current_temperatures)) <class 'dict'>
+        # Fault transitions instead of a log line for every frame.
+        for key, message in (("TINT","Temperature protection"),("HINT","Fan/heater interlock"),
+                             ("WINT","Water/humidifier interlock"),("VFLT","Fill timeout"),
+                             ("MFLT","Motor timeout or conflicting limits")):
+            active=bool(data.get(key))
+            if self._last_health.get(key)!=active:
+                self._last_health[key]=active
+                msg=f"{message}: {'ACTIVE' if active else 'clear'}"
+                self.main_software_thread_log_message("WARNING" if active else "INFO",msg)
+                self._emit_machine_message(MACHINE_SIGNAL_ALARM if active else MACHINE_SIGNAL_NORMAL,msg)
+        # Position feedback is periodic as well as edge-triggered, so a dropped edge
+        # cannot leave the PC waiting forever. Count only completed automatic turns.
+        m=self.eggTurnerMotor
+        if data.get("MFLT"):
+            m.alarm_triggered=True
+            m.new_command=None
+            m.main_state="STOPPED"
+        elif not m.alarm_triggered:
+            if data.get("ILCCW")==1 and data.get("ILCW")!=1:
+                if m.main_state=="INITIALIZATION" or m.rotation_state=="CCW_rotation_direction":
+                    m.acknowledgeFromExternal("IND_CCW")
+            elif data.get("ILCW")==1 and data.get("ILCCW")!=1:
+                if m.main_state=="INITIALIZATION" or m.rotation_state=="CW_rotation_direction":
+                    m.acknowledgeFromExternal("IND_CW")
 
-        '''
-            chatGPT: adding debounce logic.
-            La scelta migliore è implementarlo nel codice che controlla l’output dell’heater, non all’interno della classe Heater
-            La classe Heater dovrebbe occuparsi solo del controllo logico / PID.
-            La decisione di inviare o meno un comando sulla seriale è una responsabilità applicativa, 
-            quindi deve stare nel codice che usa Heater, cioè fuori da essa, per mantenere una buona separazione delle responsabilità (principio SOLID: Single Responsibility).
-        '''
-        current_state = self.thc.get_output_control()
-
-        if current_state != self._last_output_state_thc:
-            self._last_output_change_time_thc = time.time()
-            self._last_output_state_thc = current_state
-
-        '''
-            In modo PID il calore lo fa l'SSR pilotato da PWM01: il relè 1 (HTR01) è
-            ridondante. Ogni sua eccitazione però resetta l'Arduino - misurato: 39 comandi
-            HTR01 True, 39 silenzi di ~2.44 s (tempo di riavvio della scheda) e 38 NO ACK,
-            zero fallimenti su HTR01 False / PWM01 / ELV01 - quindi in modo PID non va
-            proprio inviato. Il controllore a isteresi continua comunque a girare, così
-            la sua uscita resta visibile in interfaccia e nelle statistiche.
-        '''
-        # Se è cambiato e il nuovo stato è stabile da X secondi
-        if (
-            not self.pid_temperature_is_activated and
-            self._last_output_state_thc != self._debounced_heater_output_thc and
-            self._last_output_change_time_thc is not None and
-            (time.time() - self._last_output_change_time_thc) >= self._debounce_duration
-        ):
-            self._debounced_heater_output_thc = self._last_output_state_thc
-            self.queue_command("HTR01", self._debounced_heater_output_thc)
-            self.main_software_thread_log_message('INFO', f"⚙️ Debounced Heater state sent: {self._debounced_heater_output_thc}")
-
-        # Check for persistent errors
-        self.check_errors(current_temperatures)               
-            
-            
-        # HUMIDITY CONTROLLER SECTION
-        # Stessa distinzione fatta per la temperatura: un frame senza letture di umidità
-        # è un frame parziale, non un guasto del sensore.
-        if current_humidities:
-            self.hhc.update(list(current_humidities.values()))
-        # Acqua sotto il minimo: umidificatore OFF anche se il controllo (o la modalità
-        # forceON) lo chiederebbe, per non far lavorare la pompa a secco.
-        current_state = self.hhc.get_output_control() and not self._water_lockout
-
-        if current_state != self._last_output_state_hhc:
-            self._last_output_change_time_hhc = time.time()
-            self._last_output_state_hhc = current_state
-
-        # Se è cambiato e il nuovo stato è stabile da X secondi
-        if (
-            self._last_output_state_hhc != self._debounced_heater_output_hhc and
-            self._last_output_change_time_hhc is not None and
-            (time.time() - self._last_output_change_time_hhc) >= self._debounce_duration
-        ):
-            self._debounced_heater_output_hhc = self._last_output_state_hhc
-            self.queue_command("HUMER01", self._debounced_heater_output_hhc)
-            self.main_software_thread_log_message('INFO', f"⚙️ Debounced Humidifier state sent: {self._debounced_heater_output_hhc}")
-
-        # Allarme umidità bassa persistente (usa la stessa lettura media appena
-        # aggiornata sopra): va valutato solo se hhc.update() ha appena girato.
-        if current_humidities:
-            self.check_humidity_low_alarm(self.hhc.get_mean_value())
-
-        # WATER LEVEL CONTROL - CONTROLLER SECTION
-        #weights_kg = [round(w / 1000, 1) for w in list(current_weight.values())] # from grams to kg   - ROUNDING - non mi piace molto
-        weights_kg = [math.trunc(w / 1000 * 10) / 10 for w in current_weight.values()]
-        
-        saturated_weights = self.saturate_values(weights_kg, self.VALID_RANGE_WATER_LEVEL)
-        # Idem: senza lettura della cella di carico non si tocca l'elettrovalvola.
-        if weights_kg:
-            self.whc.update(saturated_weights)
-            water_mean_kg = sum(saturated_weights) / len(saturated_weights)
-            water_min_kg = self.whc.get_lower_limit()
-            if water_mean_kg < water_min_kg:
-                if not self._water_lockout:
-                    self._water_lockout = True
-                    self.main_software_thread_log_message(
-                        'WARNING',
-                        f"💧 Acqua {water_mean_kg:.1f} kg sotto il minimo ({water_min_kg:.1f} kg): "
-                        f"umidificatore forzato OFF per proteggere la pompa")
-            elif self._water_lockout and water_mean_kg >= water_min_kg + self.WATER_LOCKOUT_RESUME_MARGIN_KG:
-                self._water_lockout = False
-                self.main_software_thread_log_message(
-                    'INFO', f"💧 Acqua {water_mean_kg:.1f} kg: umidificatore di nuovo abilitato")
-        current_state = self.whc.get_output_control()
-
-        if current_state != self._last_output_state_whc:
-            self._last_output_change_time_whc = time.time()
-            self._last_output_state_whc = current_state
-
-        # Se è cambiato e il nuovo stato è stabile da X secondi
-        if (
-            self._last_output_state_whc != self._debounced_heater_output_whc and
-            self._last_output_change_time_whc is not None and
-            (time.time() - self._last_output_change_time_whc) >= self._debounce_duration
-        ):
-            self._debounced_heater_output_whc = self._last_output_state_whc
-            self.queue_command("ELV01", self._debounced_heater_output_whc)
-            self.main_software_thread_log_message('INFO', f"⚙️ Debounced Water Electro-valve state sent: {self._debounced_heater_output_whc}")    
-            
-        # Emit the data to update the view        
-        # Collecting all values into a single list
-        # questo all_values è semplicemente una lista [17.8, 17.9, 18.0, 17.9, 17.8, 17.9] dove SO IO ad ogni posto cosa è associato...passiamo solo i valori (non bellissimo...)
-        # i mean value servono per pubblicare il valore che il controllore usa per fare effettivamente il controllo e lo metto nella sezione di isteresi
-        # list() se passi un dizionario, mentre [] se vuoi aggiugnere alla lista elementi singoli
-        if current_temperatures and current_humidities and weights_kg:
-            _temperature_references = self.get_temperature_references()
-            # all_values for MAIN VIEW page
-            all_values = (
-                list(current_temperatures.values()) +               # [0 1 2 3] Temperature interne
-                list(current_humidities.values()) +                 # [4] Umidità interna
-                list(current_humidities_temperatures.values()) +    # [5] Umidità/temperatura combinate
-                [self.thc.get_mean_value()] +                       # [6] Media THC
-                [self.hhc.get_mean_value()] +                       # [7] Media HHC
-                [self.thc.get_output_control()] +                   # [8] Output controllo THC
-                [self.hhc.get_output_control()] +                   # [9] Output controllo HHC
-                list(current_external_temperature.values()) +       # [10] Temperature esterne
-                weights_kg +                                        # [11] Peso totale o lista pesi kg
-                [self.whc.get_mean_value()] +                       # [12] Media WHC
-                [self.whc.get_output_control()] +                   # [13] Output controllo WHC
-                [self.pid_temperature.get_current_value()] +        # [14] Valore di controllo usato dal PIDController per fare i conti
-                [
-                    self.pwm if self.pid_temperature_is_activated else 0.0
-                ] +                                                 # [15] Valore PWM del sistema per arduino
-                [
-                    _temperature_references['SETPOINT'],             # [16] Setpoint del PID
-                    _temperature_references['SP_MIN'],               # [17] Limite inferiore isteresi
-                    _temperature_references['SP_MAX'],               # [18] Limite superiore isteresi
-                ]
-            )
-                        
-            self.update_view.emit(all_values)
-            
-            # all_values for STATISTICS page
-            all_values = []
-            all_values.append(self.thc.get_min_value())
-            all_values.append(self.thc.get_mean_value())
-            all_values.append(self.thc.get_max_value())
-            all_values.append(self.thc.get_on_count())
-            all_values.append(self.thc.get_off_count())
-            all_values.append(self.thc.get_time_on())
-            all_values.append(self.thc.get_time_off())
-            
-            all_values.append(self.hhc.get_min_value())
-            all_values.append(self.hhc.get_mean_value())
-            all_values.append(self.hhc.get_max_value())
-            all_values.append(self.hhc.get_on_count())
-            all_values.append(self.hhc.get_off_count())
-            all_values.append(self.hhc.get_time_on())
-            all_values.append(self.hhc.get_time_off())
-            
-            self.update_statistics.emit(all_values)
-
-            # + saving in parameters file relevan statistics
-            # In modo PID il relè HTR01 non viene mai comandato (vedi la nota sopra,
-            # nella sezione del controllore a isteresi): i suoi tempi di ON/OFF
-            # contano un'accensione che nella realtà non avviene, quindi non c'è
-            # niente da conservare. Saltando il salvataggio si evita anche di
-            # riscrivere parameters.json a ogni frame seriale, che su microSD è
-            # I/O continuo e consuma la scheda.
+        refs=self.get_temperature_references()
+        extra=dict(
+            pidRequested=self.pwm if self.pid_temperature_is_activated else 0.0,
+            pidDutyApplied=(data.get("UOUT") or 0)/1000,
+            fanDutyApplied=(data.get("FOUT") or 0)/1000,
+            tempInterlock=bool(data.get("TINT")), fanInterlock=bool(data.get("HINT")),
+            waterInterlock=bool(data.get("WINT")), waterValid=weight_valid,
+            waterAge=data.get("WAGE"), valveFault=bool(data.get("VFLT")),
+            motorFault=bool(data.get("MFLT")), motorActual=data.get("MST"),
+            motorLimitCW=bool(data.get("ILCW")),motorLimitCCW=bool(data.get("ILCCW")),
+            telemetryTimestamp=int(time.time()*1000), serialCounters=data.get("_serial_counters",{}), boardUptime=data.get("UPT"),
+            boardRAM=data.get("MEM"), maxLoopUs=data.get("LOOPUS"))
+        # Explicit field ordering, with None for a failed measurement.
+        view=[v if v in filtered else None for v in temps.values()]+[
+            hum if humidity_valid else None, htp if finite_in(htp,-40,80) else None,
+            self.thc.get_mean_value() if filtered else None,
+            self.hhc.get_mean_value() if humidity_valid else None,
+            bool(data.get("HOUT")),bool(data.get("HUMOUT")),
+            ext if finite_in(ext,-40,80) else None, weight, weight,
+            bool(data.get("VOUT")),
+            self.pid_temperature.get_current_value() if thermal_ok else None,
+            self.pwm if self.pid_temperature_is_activated else 0.0,
+            refs["SETPOINT"],refs["SP_MIN"],refs["SP_MAX"],extra]
+        self.update_view.emit(view)
+        self.update_statistics.emit([
+            self.thc.get_min_value(),self.thc.get_mean_value(),self.thc.get_max_value(),
+            self.thc.get_on_count(), self.thc.get_off_count(),self.thc.get_time_on(),self.thc.get_time_off(),
+            self.hhc.get_min_value(),self.hhc.get_mean_value(),self.hhc.get_max_value(),
+            self.hhc.get_on_count(),self.hhc.get_off_count(),self.hhc.get_time_on(),self.hhc.get_time_off()])
+        if datetime.now()-self.last_saving_time>=timedelta(minutes=self.saving_interval):
+            ts=datetime.now()
+            self.last_saving_time=ts
+            self.save_data_to_files("Temperatures", {**temps,**refs}, ts)
+            self.save_data_to_files("External_Temperature",{"EXTT":ext},ts)
+            self.save_data_to_files("Humidity",{"HUM01":hum},ts)
+            self.save_data_to_files("Water_Weight",{"WGT01":weight_g if weight_valid else None},ts)
+            self.save_data_to_files("Heater",{"Heater_Status":bool(data.get("HOUT"))},ts)
+            self.save_data_to_files("Humidifier",{"Humidifier_status":bool(data.get("HUMOUT"))},ts)
+            self.save_data_to_files("PID_Duty_Cycle",{"PID_Duty_Cycle":self.last_pwm_sent,
+                                                      "Applied":extra["pidDutyApplied"]},ts)
             if not self.pid_temperature_is_activated:
-                self.save_parameter('TEMPERATURE_HYSTERESIS_CONTROLLER_TIME_ON', self.thc.get_time_on())
-                self.save_parameter('TEMPERATURE_HYSTERESIS_CONTROLLER_TIME_OFF', self.thc.get_time_off())
-        
-        # INDUCTOR SECTION
-        """
-            IND_CCW - IND_CW induttori posizioni limite counterClockWise - clockWise
-            IND_HOR induttore posizionamento orizzontale
-            IND_DR door (apertura/chiusura della porta)
-        """
-        if current_inductors_feedbacks: # that is checking if the dictionary is not empty
-            #print(current_inductors_feedbacks)
-            
-            value = current_inductors_feedbacks.get("IND_CCW") # to handle cases where the key might not exist safely, you can use .get() - questa funzione tira fuori il valore, non la key!
-            if value is not None and value == 1:
-                # perché nella mia convenzione value == 1 significa rising edge della posizione ragginuta
-                self.eggTurnerMotor.acknowledgeFromExternal("IND_CCW")
-                
-            value = current_inductors_feedbacks.get("IND_CW") # to handle cases where the key might not exist safely, you can use .get()
-            if value is not None and value == 1:
-                self.eggTurnerMotor.acknowledgeFromExternal("IND_CW")
-        
-        
-        
-             
-        
-        # SAVING DATA IN FILES
-        time_difference = datetime.now() - self.last_saving_time
-        
-        if (time_difference >= timedelta(minutes = self.saving_interval)):
-                start_time = time.perf_counter()
-
-                # Un pacchetto seriale può arrivare incompleto (parsing parziale, ACK
-                # mancante, riga troncata): in quel caso il dizionario corrispondente è
-                # vuoto. Salvarlo lo stesso scriverebbe una riga con il solo timestamp,
-                # quindi ogni scrittura è protetta dalla sua guardia e i dataset saltati
-                # vengono elencati nel log, per poter risalire alla frequenza del problema.
-                skipped = []
-
-                if current_external_temperature:
-                    self.save_data_to_files('External_Temperature', current_external_temperature) #{'EXTT': 25.2}
-                else:
-                    skipped.append('External_Temperature')
-
-                if current_temperatures:
-                    # Alle temperature misurate accodo i riferimenti di controllo, così rileggendo
-                    # il CSV (grafici History) si vede subito a quale target puntava la macchina.
-                    # SETPOINT = riferimento PID; SP_MIN/SP_MAX = banda del controllore a isteresi.
-                    self.save_data_to_files('Temperatures', dict(
-                        list(current_temperatures.items()) + list(self.get_temperature_references().items())
-                    )) #{'TMP01': 23.1, ..., 'SETPOINT': 37.8, 'SP_MIN': 37.5, 'SP_MAX': 37.8}
-                else:
-                    skipped.append('Temperatures')
-
-                if current_humidities:
-                    self.save_data_to_files('Humidity', current_humidities) #{'HUM01': 52.5}
-                else:
-                    skipped.append('Humidity')
-
-                if current_weight:
-                    self.save_data_to_files('Water_Weight', current_weight)
-                else:
-                    skipped.append('Water_Weight')
-
-                # Questi non vengono dal pacchetto seriale ma dallo stato dei controllori,
-                # quindi sono sempre disponibili.
-                self.save_data_to_files('Heater', {'Heater_Status': self.thc.get_output_control()})  # need to pass a dictionary
-                self.save_data_to_files('Humidifier', {'Humidifier_status': self.hhc.get_output_control()})
-                self.save_data_to_files('PID_Duty_Cycle', {'PID_Duty_Cycle': self.last_pwm_sent}) # need to pass a dictionary
-
-                self.last_saving_time = datetime.now()
-                if skipped:
-                    self.main_software_thread_log_message(
-                        'WARNING',
-                        f"Pacchetto seriale incompleto: nessun dato per {', '.join(skipped)}, "
-                        f"campione saltato. Dati ricevuti: {self.current_data}"
-                    )
-                self.main_software_thread_log_message('SAVING', f"Saved data! {self.last_saving_time}")
-                
-                
-                end_time = time.perf_counter()
-                #print(f"Time requested for saving data [milli-seconds]: {(end_time - start_time)*1000}")
-
-        # GENERAL PURPOSE savings: may need to have a different saving time intervals
-        '''
-            For example, in case of thermal system identification procedure I need to probe the system temperature @ 0.1Hz - 1Hz, that is, in the most demanding case, 
-            1x saving every second (that is much more frequent that once every minute of the previous case).
-            So I need to use another branch.
-
-        '''
-        time_difference_generalPurposeSaving = datetime.now() - self.last_saving_time_generalPurposeSaving
-        if (False and (time_difference_generalPurposeSaving >= timedelta(seconds = self.saving_interval_generalPurposeSaving))):
-            
-            # GENERAL_PURPOSE_1: IDENTIFICAZIONE DEL MODELLO TERMICO DELL'INCUBATRICE
-            if self.pid_temperature_is_activated:
-                ''' 
-                    Questa parte mi serve per salvare i dati per fare l'identificazione del modello termico dell'incubatrice.
-                    Avrò bisogno di salvare la temperatura media, che mi sono creato quando è attivo il PID. Allora, anziché ricostruirmela ancora, 
-                    la prendo direttamente da lì. Per quello condiziono questa parte con lo stesso flag che crea quella variabile.                    
-                    Se dovessi aver bisogno di altri general purpose, allora li farò dedicati volta per volta
-                '''
-                #{'PWR': 20.0, 'T': 23.1, 'Tamb': 12.5, 'HEATER_STATUS': 0}
-                general_purpose_dict = {
-                    "PWR": self.configured_heater_power,
-                    "T": self.pid_temperature.get_current_value(),
-                    "Tamb": current_external_temperature["EXTT"], # siccome sto creando un dict io a mano, qui devo estrarre il valore effettivo del sensore. Non è proprio uguale a sopra...
-                    "HTR_STATE": self.thc.get_output_control()
-                }
-                
-                '''
-                    Formato di salvataggio del file:
-                        Timestamp,PWR,T,Tamb,HTR_STATE
-                        2025-12-14 10:16:54,0.158,0.0,11.8,False
-                '''
-                self.save_data_to_files('General_Purpose', general_purpose_dict)
-                self.last_saving_time_generalPurposeSaving = datetime.now()
-                self.main_software_thread_log_message('SAVING', f"General Purpose Saved data! {self.last_saving_time_generalPurposeSaving}")
+                self.save_parameter("TEMPERATURE_HYSTERESIS_CONTROLLER_TIME_ON",self.thc.get_time_on())
+                self.save_parameter("TEMPERATURE_HYSTERESIS_CONTROLLER_TIME_OFF",self.thc.get_time_off())
+            self.main_software_thread_log_message("INFO","Statistics sample queued",True)
+        if self.pid_temperature_is_activated and now-self._last_pid_diagnostic>=self.PID_DIAGNOSTIC_INTERVAL_SEC:
+            self._last_pid_diagnostic=now
+            pid=self.pid_temperature
+            self.save_data_to_files("General_Purpose",{
+                "SP":refs["SETPOINT"],"Tmean":sum(filtered)/len(filtered) if filtered else None,
+                "Tfiltered":pid.current_value if thermal_ok else None, "Tamb":ext,
+                "Error":pid.prev_error,"P":pid.p_term,"I":pid.ki*pid.integral,
+                "D":pid.d_term,"FF":pid.ff,"Trim":pid.u_trim,"Requested":self.pwm,
+                "Applied":extra["pidDutyApplied"],"Interlocked":not heat_allowed})
 
     def write_log_section_header(self):
         """
@@ -2402,11 +2107,15 @@ class MainSoftwareThread(threading.Thread):
         with open_with_retry(file_path, 'r', newline='') as file:
             old_rows = list(csv.DictReader(file))
 
-        with open_with_retry(file_path, 'w', newline='') as file:
+        temp_path=file_path+".tmp"
+        with open_with_retry(temp_path, 'w', newline='') as file:
             writer = csv.writer(file)
             writer.writerow(merged_header)
             for row in old_rows:
                 writer.writerow([row.get(column) or '' for column in merged_header])
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp_path,file_path)
 
         self.main_software_thread_log_message(
             'INFO',
@@ -2438,8 +2147,11 @@ class MainSoftwareThread(threading.Thread):
             'SP_MAX':   _num(self.thc.get_upper_limit()),
         }
 
-    def save_data_to_files(self, data_type, data_dictionary): #passo un dictionary di temperature/humidities, dimensione variabile per gestire più o meno sensori dinamicamente
-        now = datetime.now()
+    def save_data_to_files(self, data_type, data_dictionary, sample_time=None):
+        self._submit_storage(self._write_data_to_files, data_type, dict(data_dictionary), sample_time or datetime.now())
+
+    def _write_data_to_files(self, data_type, data_dictionary, sample_time):
+        now = sample_time
         current_date = now.strftime('%Y-%m-%d')
         
         script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -2710,23 +2422,27 @@ class MainSoftwareThread(threading.Thread):
             self.parameters = {}
 
     def _save_all_parameters(self):
-        """Salva tutti i parametri nel file, con backup automatico."""
-        if getattr(self, 'parameters_load_failed', False):
-            print("Salvataggio parametri saltato: il file non era leggibile all'avvio.")
-            return
-        try:
-            # Se il file originale esiste, crea una copia di backup
-            '''
-            if os.path.exists(self.parameters_file_path):
-                backup_path = self.parameters_file_path + ".bak"
-                shutil.copy2(self.parameters_file_path, backup_path)
-            '''
+        if getattr(self,"parameters_load_failed",False):
+            return True
+        return self._submit_storage(self._write_parameters_snapshot,dict(self.parameters))
 
-            # Ora salva il nuovo contenuto
-            with open_with_retry(self.parameters_file_path, "w") as f:
-                json.dump(self.parameters, f, indent=4)
-        except Exception as e:
-            print(f"Errore nel salvataggio dei parametri: {e}")
+    def _write_parameters_snapshot(self, snapshot):
+        path=self.parameters_file_path
+        tmp=path+".tmp"
+        with open_with_retry(tmp,"w",encoding="utf-8") as file:
+            json.dump(snapshot,file,indent=4,allow_nan=False)
+            file.flush()
+            os.fsync(file.fileno())
+        # Keep last known-good parameters; do not copy corrupted input over backup.
+        if os.path.exists(path):
+            try:
+                with open_with_retry(path,"r",encoding="utf-8") as file:
+                    json.load(file)
+                shutil.copy2(path,path+".bak.tmp")
+                os.replace(path+".bak.tmp",path+".bak")
+            except (OSError,ValueError):
+                pass
+        os.replace(tmp,path)
 
     def load_parameter(self, key):
         """Restituisce il valore del parametro, o None se non esiste."""
@@ -2734,9 +2450,10 @@ class MainSoftwareThread(threading.Thread):
 
     def save_parameter(self, key, value):
         """Salva o aggiorna un parametro e lo scrive su file."""
-        self.parameters[key] = value
-        self.main_software_thread_log_message('INFO', f"Saving parameter {key}: {value}", suppress_terminal_print = True)
-        self._save_all_parameters()
+        if self.parameters.get(key)!=value:
+            self.parameters[key]=value
+            self._parameters_dirty_at=time.monotonic()
+            self.main_software_thread_log_message("INFO",f"Parameter changed: {key}: {value}",True)
 
     def _load_from_backup(self):
         backup_path = self.parameters_file_path + ".bak"
@@ -2940,330 +2657,125 @@ class MainSoftwareThread(threading.Thread):
     # COPILOT PID CONTROLLER #
     
     class PIDController:
-        def __init__(self, kp=0.0, ki=0.0, kd=0.0,
-                    reference=0.0,
-                    output_min=0.0,         # [0..1] per PWM
-                    output_max=1.0):        # [0..1] per PWM
-            
-            # Current value - valore che viene dal feedback
-            self.current_value = 0.0
+        """PI/PID, normalized command 0..1. K_process and gains preserved."""
+        def __init__(self,kp=0.0,ki=0.0,kd=0.0,reference=0.0,output_min=0.0,output_max=1.0):
+            self.kp,self.ki,self.kd=kp,ki,kd
+            self.reference=reference
+            self.output_min,self.output_max=output_min,output_max
+            self.integral=0.0
+            self.output=0.0
+            self.current_value=0.0
+            self.prev_error=None
+            self._prev_y=None
+            self._y_filt=None
+            self.last_time=None
+            self.forceON=False
+            self.forceOFF=False
+            self.ff_enabled=False
+            self.ff=0.0
+            self.K_process=1.0
+            self.ambient_value=0.0
+            self.u_trim=0.0  # adaptive trim disabled until model re-identification
+            self.meas_alpha=0.2
+            self.int_deadband=0.08
+            self.p_term=0.0
+            self.d_term=0.0
 
-            # Gains (Ki espresso in [1/s])
-            self.kp = kp
-            self.ki = ki
-            self.kd = kd
+        def set_gains(self,kp,ki,kd):
+            self.kp,self.ki,self.kd=kp,ki,kd
+        def set_gain_Kp(self,v): self.kp=v
+        def set_gain_Ki(self,v):
+            old_i=self.ki*self.integral
+            self.ki=v
+            self.integral=old_i/v if v>0 else 0.0
+        def set_gain_Kd(self,v): self.kd=v
+        def set_reference_value(self,v): self.reference=v
+        def get_reference_value(self): return self.reference
+        def set_output_limits(self,min_value,max_value):
+            self.output_min,self.output_max=min_value,max_value
+        def set_control_mode(self,mode):
+            if mode=="forceON":
+                self.forceON,self.forceOFF=True,False
+            elif mode=="forceOFF":
+                self.forceON,self.forceOFF=False,True
+                self.output=self.output_min
+            elif mode=="AUTO":
+                was_manual=self.forceON or self.forceOFF
+                self.forceON=self.forceOFF=False
+                # Only on the manual->AUTO edge, never at every sensor frame.
+                if was_manual and self.prev_error is not None and self.ki>0:
+                    i=self.output-self._compute_feedforward()-self.u_trim-self.kp*self.prev_error
+                    self.integral=max(-1.0,min(1.0,i))/self.ki
+                self._prev_y=None if was_manual else self._prev_y
 
-            # Setpoint
-            self.reference = reference
+        def reset_after_fault(self):
+            # A safety trip is NOT a manual/auto transition; clear stored energy.
+            self.output=self.output_min
+            self.integral=0.0
+            self.prev_error=None
+            self._prev_y=None
+            self._y_filt=None
+            self.last_time=None
+            self.p_term=self.d_term=0.0
 
-            # Output limits (normalizzati: 0..1 -> PWM 0..255)
-            self.output_min = output_min
-            self.output_max = output_max
+        def set_feedforward_params(self,K_process,ambient_value,enable=True):
+            self.K_process=float(K_process)
+            self.ambient_value=float(ambient_value)
+            self.ff_enabled=bool(enable)
+        def update_ambient(self,ambient_value):
+            if math.isfinite(ambient_value):
+                self.ambient_value=float(ambient_value)
 
-            # Internal state
-            self.integral = 0.0
-            self.prev_error = None
-            self.prev_output = 0.0
-            self.output = 0.0
+        def _compute_feedforward(self):
+            if not self.ff_enabled or self.K_process<=0:
+                return 0.0
+            return max(0.0,min(1.0,(self.reference-self.ambient_value)/self.K_process))
 
-            # Time tracking
-            self.last_time = None
-
-            # Modalità
-            self.forceON = False
-            self.forceOFF = False
-
-            # -----------------------------
-            # Feedforward termico
-            # -----------------------------
-            self.ff_enabled = False
-            self.ff = 0.0
-            self.K_process = 1.0      # °C per unità di comando (u in [0,1])
-            self.ambient_value = 0.0  # Tamb (°C)
-
-            # Aggiungere un trim del feedforward (bias adattivo, molto lento)            
-            self.u_trim = 0.0         # bias adattivo del feedforward
-            self.T_trim = 3600.0      # [s] costante di tempo del trim (es. 1 h)
-            self.trim_min = -0.2      # limiti di sicurezza sul bias
-            self.trim_max =  0.2
-
-            # Filtrare la misura (EMA 10–20 s) e usare deadband coerente
-            # exponential moving average filter - l'errore letto diventa continuo e non più a gradini di 0.1°C
-            self.meas_alpha = 0.2    # filtro EMA (costante ~10–20 s con Ts=2 s)
-            self._y_filt    = None
-
-            self.int_deadband = 0.08 # °C, coerente con misura filtrata
-            self.int_db_gain  = 0.20 # integra al 20% dentro la deadband
-
-
-
-        # --------------------------
-        # Configuration methods
-        # --------------------------
-        def set_gains(self, kp, ki, kd):
-            self.kp = kp
-            self.ki = ki
-            self.kd = kd
-
-        def set_gain_Kp(self, value):
-            self.kp = value
-
-        def set_gain_Ki(self, value):
-            self.ki = value
-
-        def set_gain_Kd(self, value):
-            self.kd = value
-
-        def set_reference_value(self, ref_value):
-            self.reference = ref_value
-
-        def get_reference_value(self):
-            return self.reference
-
-        def set_output_limits(self, min_value, max_value):
-            self.output_min = min_value
-            self.output_max = max_value
-
-        def set_control_mode(self, control_mode):
-            if control_mode == "forceON":
-                self.forceON = True
-                self.forceOFF = False
-            elif control_mode == "forceOFF":
-                self.forceON = False
-                self.forceOFF = True
-            elif control_mode == "AUTO":
-                # Bumpless transfer: ricalibra l'integrale per evitare salti
-                # Iterm = (output_desiderato - ff - Kp*e)/Ki
-                # se Ki==0, non toccare l'integrale
-                self.forceON = False
-                self.forceOFF = False
-                if self.ki > 0.0 and self.prev_error is not None:
-                    self.ff = self._compute_feedforward()
-                    desired_u = self.output  # resta dove sei
-                    self.integral = max(self.output_min, min(self.output_max,
-                                        desired_u)) - self.ff - self.kp * self.prev_error
-                    # L'integrale è in unità "u"; l'aggiornamento in update terrà conto di dt
-
-        def set_feedforward_params(self, K_process, ambient_value, enable=True):
-            """
-            Imposta i parametri del feedforward termico.
-            K_process: °C per unità (u in [0..1])
-            ambient_value: temperatura ambiente (°C)
-            enable: abilita/disabilita feedforward
-            """
-            self.K_process = float(K_process)
-            self.ambient_value = float(ambient_value)
-            self.ff_enabled = bool(enable)
-
-        def update_ambient(self, ambient_value):
-            """Aggiorna la temperatura ambiente in tempo reale (opzionale)."""
-            self.ambient_value = float(ambient_value)
-
-        # --------------------------
-        # Update cycle
-        # --------------------------
-        def update(self, current_value_loc, dt_threshold):
-            """
-            Compute PID+FF output con misura automatica di dt,
-            clamping e anti-windup.
-            
-            dt_threshold = secondi → il PID aggiorna solo se sono passati almeno dt_threshold secondi.
-            """
-
-            now = time.time()
-
-            # ---- Calculate dt automatically ----
-            if self.last_time is None:
-                self.last_time = now
-                dt = 0.0  # first call; no action possible
-            else:
-                dt = now - self.last_time
-
-            # Only proceed if enough time has passed
-            if dt < dt_threshold:
-                # Non abbastanza tempo: ritorna output precedente
+        def update(self,current_value_loc,dt_threshold):
+            now=time.monotonic()
+            if not math.isfinite(current_value_loc):
+                self.reset_after_fault()
+                return True
+            if self.last_time is not None and now-self.last_time<dt_threshold:
                 return False
-
-            self.last_time = now
-
-            # Modalità manuali
-            if self.forceON:
-                self.output = self.output_max
-                self.prev_output = self.output
+            dt=dt_threshold if self.last_time is None else min(now-self.last_time,5.0)
+            self.last_time=now
+            y=float(current_value_loc)
+            self._y_filt=y if self._y_filt is None else self.meas_alpha*y+(1-self.meas_alpha)*self._y_filt
+            self.current_value=self._y_filt
+            e=self.reference-self.current_value
+            self.p_term=self.kp*e
+            # Derivative on measurement; avoids derivative kick on SP changes.
+            self.d_term=0.0 if self._prev_y is None or dt<=0 else -self.kd*(self.current_value-self._prev_y)/dt
+            self._prev_y=self.current_value
+            self.prev_error=e
+            self.ff=self._compute_feedforward()
+            base=self.ff+self.u_trim+self.p_term+self.d_term
+            if self.forceON or self.forceOFF:
+                self.output=self.output_max if self.forceON else self.output_min
                 return True
-            elif self.forceOFF:
-                self.output = self.output_min
-                self.prev_output = self.output
-                return True
-            # altrimenti AUTO
-
-            
-            # -----------------------------
-            # Lettura misura con EMA (opzionale)
-            # -----------------------------
-            meas_alpha = getattr(self, 'meas_alpha', None)  # None → disabilitato
-            y_meas = float(current_value_loc)
-            if meas_alpha is not None:
-                # stato filtro
-                if getattr(self, '_y_filt', None) is None:
-                    self._y_filt = y_meas
-                else:
-                    self._y_filt = meas_alpha * y_meas + (1.0 - meas_alpha) * self._y_filt
-                self.current_value = self._y_filt
-            else:
-                self.current_value = y_meas
-
-            # -----------------------------
-            # Errori e derivative
-            # -----------------------------
-            beta = getattr(self, 'beta', 1.0)  # setpoint weighting sul P
-            error = self.reference - self.current_value
-            e_P   = beta * self.reference - self.current_value
-
-            prev_err = getattr(self, 'prev_error', None)
-            if dt <= 0.0 or prev_err is None:
-                derivative = 0.0
-            else:
-                derivative = (error - prev_err) / dt
-
-            # -----------------------------
-            # Feedforward = nominale + trim lento
-            # -----------------------------
-            self.ff = self._compute_feedforward()  # nominale
-            u_trim   = getattr(self, 'u_trim', 0.0)
-            T_trim   = getattr(self, 'T_trim', 0.0)
-            trim_min = getattr(self, 'trim_min', -0.2)
-            trim_max = getattr(self, 'trim_max',  +0.2)
-
-            ff_total = self.ff + u_trim
-
-            # -----------------------------
-            # Uscita non clippata: FF + P + I + D
-            # -----------------------------
-            raw_output_noI = ff_total + self.kp * e_P + self.kd * derivative
-            raw_output     = raw_output_noI + self.ki * self.integral
-
-            # Clamping
-            clamped_output = max(self.output_min, min(raw_output, self.output_max))
-            saturated      = (clamped_output != raw_output)
-
-            # -----------------------------
-            # Soft-deadband sull'integrale
-            # -----------------------------
-            int_deadband = getattr(self, 'int_deadband', 0.10)  # °C
-            int_db_gain  = getattr(self, 'int_db_gain',  0.20)  # fattore 0..1 dentro la deadband
-
-            if int_deadband is None or int_deadband <= 0.0:
-                w_int = 1.0
-            else:
-                abs_e = abs(error)
-                if abs_e >= int_deadband:
-                    w_int = 1.0
-                else:
-                    # rampa lineare: a 0 → 0, a deadband → int_db_gain
-                    # (micro-integrazione per memorizzare il bias anche con errore quantizzato)
-                    eps  = 1e-9
-                    w_int = int_db_gain * (abs_e / max(int_deadband, eps))
-
-            # -----------------------------
-            # Anti-windup + integrazione pesata
-            # -----------------------------
-            if dt > 0.0:
-                if not saturated:
-                    self.integral += w_int * error * dt
-                else:
-                    # integra solo se l'errore tende a far rientrare dalla saturazione
-                    if (raw_output > self.output_max and error < 0) or \
-                    (raw_output < self.output_min and error > 0):
-                        self.integral += w_int * error * dt
-                    # altrimenti non integra
-
-            # -----------------------------
-            # Adattamento TRIM (molto lento)
-            # -----------------------------
-            # Avvicina (FF+trim) all'uscita applicata indipendentemente dall'errore (utile anche quando errore=0)
-            if dt > 0.0 and T_trim and T_trim > 0.0:
-                #u_trim += (clamped_output - raw_output_noI) * (dt / T_trim)
-                u_trim += (raw_output_noI - clamped_output) * (dt / T_trim)
-                # limiti di sicurezza
-                if u_trim < trim_min: u_trim = trim_min
-                if u_trim > trim_max: u_trim = trim_max
-                self.u_trim = u_trim  # salva back
-
-            # -----------------------------
-            # Ricalcolo finale output con integral aggiornato
-            # -----------------------------
-            ff_total = self.ff + getattr(self, 'u_trim', 0.0)
-            raw_output_noI = ff_total + self.kp * e_P + self.kd * derivative
-            raw_output     = raw_output_noI + self.ki * self.integral
-
-            self.output = max(self.output_min, min(raw_output, self.output_max))
-            self.prev_output = self.output
-            self.prev_error  = error  # aggiorno qui, dopo avere usato prev_err
-
-            # DEBUGGING
-            print(
-                    f"Kp {self.kp}"  
-                    f" Ki {round(self.ki, 4)}"
-                    f" Integral action: {round(self.ki * self.integral, 3)}"  
-                    f" Output: {self.output}"
-                    f" ff: {round(self.ff, 4)}" 
-                    f" U_trim: {self.u_trim}"   
-                    f" ff_tot: {round(ff_total, 4)}" 
-                    f" e: {e_P}"                  
-                    )
-
+            # Conditional integration, with smooth attenuation around zero error.
+            # A single integral state is expressed in error*s (Ki multiplies it).
+            if self.ki>0 and dt>0:
+                factor=0.2+0.8*min(1.0,abs(e)/self.int_deadband)
+                old_i=self.ki*self.integral
+                raw=base+old_i
+                if ((self.output_min<=raw<=self.output_max) or
+                    (raw>self.output_max and e<0) or (raw<self.output_min and e>0)):
+                    i_new=max(-1.0,min(1.0,old_i+self.ki*factor*e*dt))
+                    # Prevent a new increment crossing a saturation boundary.
+                    if raw<=self.output_max and base+i_new>self.output_max:
+                        i_new=self.output_max-base
+                    if raw>=self.output_min and base+i_new<self.output_min:
+                        i_new=self.output_min-base
+                    self.integral=max(-1.0,min(1.0,i_new))/self.ki
+            self.output=max(self.output_min,min(self.output_max,base+self.ki*self.integral))
             return True
 
-
-        # --------------------------
-        # Helpers
-        # --------------------------
-        def _compute_feedforward(self):
-            if not self.ff_enabled or self.K_process <= 0.0:
-                return 0.0
-            # u_ff = (Tsp - Tamb) / K_process  → clamp [0..1]
-            u_ff = (self.reference - self.ambient_value) / self.K_process
-            return max(self.output_min, min(u_ff, self.output_max))
-
-        def get_current_value(self):
-            return round(self.current_value, 1)   
-
-        def get_output(self):
-            return self.output
-
-        '''
-        copilot
-        def get_output_for_arduino(self):
-            """
-            Converte l'uscita normalizzata [0..1] in PWM 0–255 per Arduino.
-            Usa i limiti output_min/output_max per scalare.
-            """
-            output_clamped = max(self.output_min, min(self.output, self.output_max))
-            pwm_value = int(round((output_clamped - self.output_min) /
-                                (self.output_max - self.output_min) * 255.0))
-            pwm_value = max(0, min(pwm_value, 255))
-            
-            return pwm_value
-        '''
-        def get_output_for_arduino(self):
-            output_clamped = max(self.output_min, min(self.output, self.output_max))
-
-            pwm_float = (
-                (output_clamped - self.output_min) /
-                (self.output_max - self.output_min) * 255.0
-            )
-
-            # filtro
-            self._pwm_filt = 0.8 * getattr(self, "_pwm_filt", pwm_float) + 0.2 * pwm_float
-
-            return max(0, min(int(self._pwm_filt), 255))
-        
-        def get_normalized_output(self):
-            # 2 cifre decimali
-            value = max(self.output_min, min(self.output, self.output_max))
-            return math.trunc(value * 100) / 100
-
+        def get_current_value(self): return self.current_value
+        def get_output(self): return self.output
+        def get_normalized_output(self): return round(max(self.output_min,min(self.output,self.output_max)),3)
+        def get_output_for_arduino(self): return int(round(self.get_normalized_output()*255))
 
     class HysteresisController:
         def __init__(self, lower_limit, upper_limit):            
@@ -3353,7 +2865,7 @@ class MainSoftwareThread(threading.Thread):
                 new_output = False # FOR SAFETY!! no values in input, means no good temperatures are passed, then OFF the actuator
             else:            
                 # Calculate the mean of the values
-                self._mean_value = round(sum(values) / len(values), 1)
+                self._mean_value = sum(values) / len(values)
                             
                 # Update the max and min values reached
                 for value in values:
@@ -3361,7 +2873,7 @@ class MainSoftwareThread(threading.Thread):
                     self._min_value = min(self._min_value, value)                
                 
                 # Check if output state changes
-                if self.lower_limit == self.upper_limit:
+                if self.lower_limit >= self.upper_limit:
                     new_output = False
                 elif self.forceON: 
                     new_output = True               
@@ -3403,11 +2915,11 @@ class MainSoftwareThread(threading.Thread):
         
         # Method to get the maximum value reached
         def get_max_value(self):
-            return self._max_value
+            return self._max_value if math.isfinite(self._max_value) else None
         
         # Method to get the minimum value reached
         def get_min_value(self):
-            return self._min_value
+            return self._min_value if math.isfinite(self._min_value) else None
 
         # Method to get the mean value of the last monitored inputs
         def get_mean_value(self):
@@ -3569,7 +3081,7 @@ class MainSoftwareThread(threading.Thread):
         def acknowledgeFromExternal(self, ack):
             self.last_ack_time = time.time()
             self.acknowledge_from_external = ack  
-            print(f"Acknowledge received from external:{ack}")          
+            # Feedback handled by the control task.          
             
         def resetNewCommand(self):
             self.new_command = None
@@ -3683,8 +3195,9 @@ class MainSoftwareThread(threading.Thread):
                 self.update_motor_data = True
                 self.last_motor_data_update_sec = time.time()
             
-            elif self.main_state == "AUTOMATIC_MODE":
-                if (current_time - self.last_execution_time >= self.auto_function_interval_sec or self.force_change_rotation_flag):
+            if self.main_state == "AUTOMATIC_MODE":
+                if (not self.alarm_triggered and self.rotation_state in ("CCW_reached","CW_reached","stopped_from_CCW_rotation_direction","stopped_from_CW_rotation_direction") and
+                    (current_time - self.last_execution_time >= self.auto_function_interval_sec or self.force_change_rotation_flag)):
                     
                     if self.rotation_state == "CCW_reached" or self.rotation_state == "CCW_rotation_direction" or self.rotation_state == "stopped_from_CCW_rotation_direction":
                         self.rotation_state = "CW_rotation_direction"
@@ -3694,7 +3207,6 @@ class MainSoftwareThread(threading.Thread):
                         
                     print(f"{self.name}: Changing rotation direction to {self.rotation_state}.")                    
                     self.last_execution_time = current_time
-                    self.turnsCounter += 1
                     self.new_command = "automatic_" + self.rotation_state
                     print(f"{'Activating' if (self.rotation_state == 'CW_rotation_direction' or self.rotation_state == 'CCW_rotation_direction') else 'Deactivating'} diagnostics")                    
                     
@@ -3706,12 +3218,14 @@ class MainSoftwareThread(threading.Thread):
                     # diagnostic: attesa del feedback
                     if (time.time() - self.last_execution_time) >= self.rotation_in_progress_timeout_sec:
                         # manda comando di STOP
-                        #self.new_command = "stop"
-                        pass
+                        self.new_command = "stop"
+                        self.alarm_triggered = True
+                        self.main_state = "STOPPED"
                         
                     if self.acknowledge_from_external is not None:         
                         if self.acknowledge_from_external == "IND_CCW" and self.rotation_state == "CCW_rotation_direction":
                             self.rotation_state = "CCW_reached"
+                            self.turnsCounter += 1
                             self.last_stable_position = self.rotation_state
                             self.last_time_stable_position_is_reached = datetime.now()
                             print(f"{'Activating' if (self.rotation_state == 'CW_rotation_direction' or self.rotation_state == 'CCW_rotation_direction') else 'Deactivating'} diagnostics")
@@ -3720,6 +3234,7 @@ class MainSoftwareThread(threading.Thread):
                             
                         if self.acknowledge_from_external == "IND_CW" and self.rotation_state == "CW_rotation_direction":
                             self.rotation_state = "CW_reached"
+                            self.turnsCounter += 1
                             self.last_stable_position = self.rotation_state
                             self.last_time_stable_position_is_reached = datetime.now()
                             print(f"{'Activating' if (self.rotation_state == 'CW_rotation_direction' or self.rotation_state == 'CCW_rotation_direction') else 'Deactivating'} diagnostics")
@@ -3799,12 +3314,12 @@ class WebBridge:
         main_software_thread.update_machine_message.connect(self.on_update_machine_message)
 
         # WebBridge → MainSoftwareThread
-        self.button_clicked.connect(main_software_thread.handle_button_click)
-        self.float_spinBox_value_changed.connect(main_software_thread.handle_float_spinBox_value)
+        self.button_clicked.connect(lambda *args: main_software_thread.post_event(main_software_thread.handle_button_click, *args))
+        self.float_spinBox_value_changed.connect(lambda *args: main_software_thread.post_event(main_software_thread.handle_float_spinBox_value, *args))
         self.initialization_step.connect(main_software_thread.handle_intialization_step)
         self.initialization_done.connect(main_software_thread.handle_initialization_done)
-        self.radio_button_toggled.connect(main_software_thread.handle_radio_button_toggle)
-        self.date_changed.connect(main_software_thread.on_date_received)
+        self.radio_button_toggled.connect(lambda *args: main_software_thread.post_event(main_software_thread.handle_radio_button_toggle, *args))
+        self.date_changed.connect(lambda *args: main_software_thread.post_event(main_software_thread.on_date_received, *args))
 
         # Send default values (mirrors what MainWindow.__init__ emitted from .ui defaults)
         self._send_init_defaults()
@@ -3950,6 +3465,8 @@ class WebBridge:
             d['setpoint'] = all_data[16]
             d['spMin']    = all_data[17]
             d['spMax']    = all_data[18]
+        if len(all_data)>=20 and isinstance(all_data[19],dict):
+            d.update(all_data[19])
         self.current_state['view'] = d
         socketio.emit('update_view', d)
 
@@ -4026,6 +3543,16 @@ class WebBridge:
     def on_update_radio_button(self, name, value):
         if 'radio_buttons' not in self.current_state:
             self.current_state['radio_buttons'] = {}
+        groups = (
+            ("heaterOFF_radioBtn","heaterAUTO_radioBtn","heaterON_radioBtn"),
+            ("humidifierOFF_radioBtn","humidifierAUTO_radioBtn","humidifierON_radioBtn"),
+            ("evalveOFF_radioBtn","evalveAUTO_radioBtn","evalveON_radioBtn"),
+            ("PIDActive_radioBtn","hysteresisActive_radioBtn"))
+        if value:
+            for group in groups:
+                if name in group:
+                    for other in group:
+                        self.current_state['radio_buttons'][other] = other==name
         self.current_state['radio_buttons'][name] = value
         socketio.emit('update_radio', {'name': name, 'checked': value})
 

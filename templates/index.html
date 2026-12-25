@@ -679,7 +679,7 @@
   <div class="sb-footer">
     <div class="conn-row">
       <div id="conn-dot"></div>
-      <span id="conn-lbl">Disconnected</span>
+      <span id="conn-lbl">Disconnected</span><span id="arduinoFreshness" style="color:var(--muted)"> · Arduino: —</span>
     </div>
     <div id="sys-time">--:--:--</div>
   </div>
@@ -695,7 +695,7 @@
     <!-- Row 1: gauges + water tank -->
     <div class="row g-2 mb-2">
 
-      <!-- Big temperature arc gauge -->
+      <!-- Temperature gauge with a flat-ended filled arc -->
       <div class="col-lg-4">
         <div class="gcard h-100 d-flex flex-column align-items-center justify-content-center">
           <div class="gcard-title w-100">Internal Temperature (avg)</div>
@@ -705,15 +705,15 @@
             <text class="svg-muted" x="162" y="128" text-anchor="middle" font-size="9">45°</text>
             <!-- background track -->
             <circle class="svg-track" cx="90" cy="90" r="62"
-              fill="none" stroke-width="10" stroke-linecap="round"
-              stroke-dasharray="290.4 97.2"
+              fill="none" stroke-width="10" stroke-linecap="butt"
+              stroke-dasharray="292.168117 97.389372"
               transform="rotate(135, 90, 90)"/>
-            <!-- value arc (colore deciso dal JS in base alla temperatura) -->
+            <!-- Temperatura reale: arco pieno con estremità radiale netta -->
             <circle id="tempGaugeArc" cx="90" cy="90" r="62"
-              fill="none" stroke="transparent" stroke-width="10" stroke-linecap="round"
-              stroke-dasharray="0 387.6"
+              fill="none" style="stroke:transparent" stroke-width="10" stroke-linecap="butt"
+              stroke-dasharray="0 389.557489"
               transform="rotate(135, 90, 90)"/>
-            <!-- setpoint marker: tacca radiale sull'arco, nascosta finché il setpoint è ignoto -->
+            <!-- Setpoint: tacca sottile all'esterno, distinta anche a temperatura = SP -->
             <line id="gaugeSpTick" class="svg-ref" x1="90" y1="90" x2="90" y2="90"
               stroke-width="2" stroke-linecap="round" opacity="0">
               <title id="gaugeSpTickTitle"></title>
@@ -758,7 +758,7 @@
           <div class="w-100 mt-3">
             <div class="d-flex justify-content-between" style="font-size:.67rem;color:var(--muted);margin-bottom:.25rem">
               <span class="i18n-auto">Heater duty cycle</span>
-              <span id="pidDutyCycle">---</span>
+              <span id="pidDutyCycle">---</span><div style="font-size:.72rem;color:var(--muted)">Applied: <strong id="pidAppliedDash">—</strong></div>
             </div>
             <div class="dc-bar"><div class="dc-fill" id="dcFill" style="width:0%"></div></div>
           </div>
@@ -793,14 +793,13 @@
             <text class="svg-muted" x="162" y="128" text-anchor="middle" font-size="9">100%</text>
             <!-- background track -->
             <circle class="svg-track" cx="90" cy="90" r="62"
-              fill="none" stroke-width="10" stroke-linecap="round"
-              stroke-dasharray="290.4 97.2"
+              fill="none" stroke-width="10" stroke-linecap="butt"
+              stroke-dasharray="292.168117 97.389372"
               transform="rotate(135, 90, 90)"/>
-            <!-- value arc: parte trasparente come quello della temperatura, così
-                 con arco a zero il linecap tondo non lascia un pallino blu -->
+            <!-- Arco pieno con estremità radiale netta -->
             <circle id="humGaugeArc" class="svg-arc-blue" cx="90" cy="90" r="62"
-              fill="none" style="stroke:transparent" stroke-width="10" stroke-linecap="round"
-              stroke-dasharray="0 387.6"
+              fill="none" style="stroke:transparent" stroke-width="10" stroke-linecap="butt"
+              stroke-dasharray="0 389.557489"
               transform="rotate(135, 90, 90)"/>
             <!-- limiti di isteresi (Max/Min): tacche sottili sull'arco -->
             <g class="svg-max">
@@ -915,7 +914,7 @@
             <div style="flex:1">
               <div class="kpi mb-2">
                 <div class="kpi-lbl">Water Weight</div>
-                <div class="kpi-val" id="waterWeight">---</div>
+                <div class="kpi-val" id="waterWeight">---</div><div style="font-size:.72rem;color:var(--muted)">Sample age: <span id="waterAgeDash">—</span></div>
                 <div style="font-size:.65rem;color:var(--muted)">kg</div>
               </div>
               <div class="kpi mb-2">
@@ -976,12 +975,12 @@
             <text class="svg-muted" x="18" y="128" text-anchor="middle" font-size="9">0%</text>
             <text class="svg-muted" x="162" y="128" text-anchor="middle" font-size="9">100%</text>
             <circle class="svg-track" cx="90" cy="90" r="62"
-              fill="none" stroke-width="10" stroke-linecap="round"
-              stroke-dasharray="290.4 97.2"
+              fill="none" stroke-width="10" stroke-linecap="butt"
+              stroke-dasharray="292.168117 97.389372"
               transform="rotate(135, 90, 90)"/>
             <circle id="fanGaugeArc" class="svg-arc-blue" cx="90" cy="90" r="62"
-              fill="none" style="stroke:transparent" stroke-width="10" stroke-linecap="round"
-              stroke-dasharray="0 387.6"
+              fill="none" style="stroke:transparent" stroke-width="10" stroke-linecap="butt"
+              stroke-dasharray="0 389.557489"
               transform="rotate(135, 90, 90)"/>
             <text id="gaugeFanVal" class="svg-text" x="90" y="85" text-anchor="middle"
               font-size="26" font-weight="800" font-family="sans-serif">--%</text>
@@ -1176,7 +1175,7 @@
           <div class="d-flex flex-wrap gap-3 align-items-center">
             <span class="spill off" id="heaterStatus_t"><span class="dot"></span>OFF</span>
             <div style="font-size:.81rem">PID value&nbsp;<strong style="color:var(--blue)" id="pidCurrentValue_t">---</strong></div>
-            <div style="font-size:.81rem">Duty cycle&nbsp;<strong style="color:var(--amber)" id="pidDutyCycle_t">---</strong></div>
+            <div style="font-size:.81rem">Requested duty&nbsp;<strong style="color:var(--amber)" id="pidDutyCycle_t">---</strong> · Applied: <strong id="pidAppliedTemp">—</strong></div>
           </div>
         </div>
 
@@ -1206,7 +1205,7 @@
           <div class="gcard-title">Current Readings</div>
           <div class="info-row"><span class="il">Humidity</span>         <span class="iv" id="humidity1_w">---</span></div>
           <div class="info-row"><span class="il">Sensor Temperature</span><span class="iv" id="tempFromHumidity_w">---</span></div>
-          <div class="info-row"><span class="il">Water Weight</span>     <span class="iv" id="waterWeight_w">---</span></div>
+          <div class="info-row"><span class="il">Water Weight</span>     <span class="iv" id="waterWeight_w">---</span></div><div class="info-row"><span class="il">Sample age</span><span class="iv" id="waterAgeDetail">—</span></div>
           <div class="info-row"><span class="il">Hum. Ctrl Mean</span>   <span class="iv" id="humCtrlVal_w">---</span></div>
           <div class="info-row"><span class="il">Water Ctrl Mean</span>  <span class="iv" id="waterCtrlVal_w">---</span></div>
         </div>
@@ -1803,6 +1802,24 @@
           </div>
         </div>
 
+        <div class="gcard mt-3"><div class="gcard-title">Arduino diagnostics</div>
+<div class="health-item"><div class="health-dot" id="hd-temp-lock"></div><span class="health-lbl">Temperature protection</span><span class="health-val" id="hv-temp-lock">—</span></div>
+<div class="health-item"><div class="health-dot" id="hd-fan-lock"></div><span class="health-lbl">Fan / heater interlock</span><span class="health-val" id="hv-fan-lock">—</span></div>
+<div class="health-item"><div class="health-dot" id="hd-water-lock"></div><span class="health-lbl">Water / humidifier interlock</span><span class="health-val" id="hv-water-lock">—</span></div>
+<div class="health-item"><div class="health-dot" id="hd-fill-fault"></div><span class="health-lbl">Valve fill fault</span><span class="health-val" id="hv-fill-fault">—</span></div>
+<div class="health-item"><div class="health-dot" id="hd-motor-fault"></div><span class="health-lbl">Motor fault</span><span class="health-val" id="hv-motor-fault">—</span></div>
+<div class="health-item"><span class="health-lbl">Applied SSR duty</span><span class="health-val" id="hv-fw-applied">—</span></div>
+<div class="health-item"><span class="health-lbl">Applied fan duty</span><span class="health-val" id="hv-fw-fan">—</span></div>
+<div class="health-item"><span class="health-lbl">Water sample age</span><span class="health-val" id="hv-fw-water">—</span></div>
+<div class="health-item"><span class="health-lbl">Motor output</span><span class="health-val" id="hv-fw-motor">—</span></div>
+<div class="health-item"><span class="health-lbl">Limit switches CW / CCW</span><span class="health-val" id="hv-fw-limits">—</span></div>
+<div class="health-item"><span class="health-lbl">CRC errors PC / Arduino</span><span class="health-val" id="hv-fw-crc">—</span></div>
+<div class="health-item"><span class="health-lbl">Retries / failed commands</span><span class="health-val" id="hv-fw-retry">—</span></div>
+<div class="health-item"><span class="health-lbl">Mismatched ACKs</span><span class="health-val" id="hv-fw-ack">—</span></div>
+<div class="health-item"><span class="health-lbl">Free board RAM</span><span class="health-val" id="hv-fw-ram">—</span></div>
+<div class="health-item"><span class="health-lbl">Max loop gap</span><span class="health-val" id="hv-fw-loop">—</span></div>
+<div class="health-item"><span class="health-lbl">Board uptime</span><span class="health-val" id="hv-fw-up">—</span></div>
+<div class="d-flex flex-wrap gap-2 mt-3"><button class="mbtn" onclick="sendButton('resetMotorFault_btn')">Reset motor fault</button><button class="mbtn" onclick="sendButton('resetValveFault_btn')">Reset valve fault (OFF)</button></div></div>
         <div class="gcard mt-3">
           <div class="gcard-title">Performance</div>
           <div class="sb-row">
@@ -1940,6 +1957,31 @@ function ensurePlotly() {
 
 // ── i18n (EN/IT) ─────────────────────────────────────────────────────────
 const I18N_IT = {
+  "Applied:": "Applicato:",
+  "Requested duty": "Duty richiesto",
+  "Applied SSR duty": "Duty SSR applicato",
+  "Applied fan duty": "Duty ventole applicato",
+  "Sample age": "Età misura",
+  "Water sample age": "Età misura acqua",
+  "Arduino diagnostics": "Diagnostica Arduino",
+  "Temperature protection": "Protezione temperatura",
+  "Fan / heater interlock": "Interblocco ventole / riscaldatore",
+  "Water / humidifier interlock": "Interblocco acqua / umidificatore",
+  "Valve fill fault": "Guasto riempimento",
+  "Motor fault": "Guasto motore",
+  "Motor output": "Uscita motore",
+  "Limit switches CW / CCW": "Finecorsa CW / CCW",
+  "CRC errors PC / Arduino": "Errori CRC PC / Arduino",
+  "Retries / failed commands": "Tentativi / comandi falliti",
+  "Mismatched ACKs": "ACK non corrispondenti",
+  "Free board RAM": "RAM libera scheda",
+  "Max loop gap": "Intervallo massimo loop",
+  "Board uptime": "Tempo di attività scheda",
+  "Reset motor fault": "Reset guasto motore",
+  "Reset valve fault (OFF)": "Reset guasto valvola (OFF)",
+  "No data": "Dati assenti",
+  "ACTIVE": "ATTIVO",
+  "Clear": "Regolare",
   // Sidebar
   'Incubator': 'Incubatrice', 'Control Panel': 'Pannello di Controllo',
   'Monitor': 'Monitoraggio', 'Control': 'Controllo', 'Setup': 'Configurazione',
@@ -2219,6 +2261,7 @@ socket.on('disconnect', () => {
   document.getElementById('conn-dot').classList.remove('ok');
   document.getElementById('conn-lbl').textContent = tr('Disconnected');
   setHealthItem('hd-broker', 'hv-broker', 'err', 'Disconnected');
+  markTelemetryStale();
 });
 
 socket.on('full_state', state => {
@@ -2299,6 +2342,7 @@ function throttled(fn) {
     pending = data;
     const elapsed = Date.now() - lastRun;
     if (elapsed >= _refreshIntervalMs) {
+      if (timer) { clearTimeout(timer); timer = null; }
       lastRun = Date.now();
       fn(pending);
       pending = null;
@@ -2313,7 +2357,11 @@ function throttled(fn) {
   };
 }
 
-socket.on('update_view',            throttled(applyView));
+const drawView = throttled(d => applyView(d, false));
+socket.on('update_view', d => {
+  _lastDataTime = Date.now();
+  drawView(d);
+});
 socket.on('update_statistics',      throttled(applyStatistics));
 socket.on('update_days_statistics', throttled(applyDaysStats));
 socket.on('update_motor',           throttled(applyMotor));
@@ -2456,7 +2504,7 @@ function setPill(id, isOn, onTxt, offTxt, onClass) {
     el.__pillLabel = label;
   }
 
-  const txt = tr(isOn ? onTxt : offTxt);
+  const txt = tr(isOn === null ? 'No data' : isOn ? onTxt : offTxt);
   if (label.nodeValue !== txt) label.nodeValue = txt;
 
   const cls = 'spill ' + (isOn ? ('on' + (onClass ? ' ' + onClass : '')) : 'off');
@@ -2479,8 +2527,9 @@ function setHealthItem(dotId, valId, status, text) {
 }
 
 // ── Gauge: arc gauge using stroke-dasharray on a circle ───────────────────
-// 270° arc: circumference for r=62 → 2π*62 = 389.6; 270/360 * 389.6 = 292.2; rest = 97.4
-const TEMP_CIRC = 389.6, TEMP_ARC = 292.2;
+// Exact circumference and 270° sweep for the common 62 px gauge radius.
+// With linecap=butt, neither end extends beyond its mathematical angle.
+const TEMP_CIRC = 2 * Math.PI * 62, TEMP_ARC = TEMP_CIRC * 0.75;
 // Il gauge dell'umidità ha la stessa geometria di quello della temperatura
 const HUM_CIRC  = TEMP_CIRC, HUM_ARC = TEMP_ARC;
 
@@ -2493,25 +2542,29 @@ function tempGaugeColor(t) {
   return cssVar('--red');                     // hot
 }
 
-// Scala del gauge temperatura, condivisa fra arco e tacca di setpoint
+// Temperatura e setpoint usano la medesima conversione:
+// 30 °C a 135°, 45 °C a 405° (escursione di 270°).
 const TEMP_GAUGE_MIN = 30, TEMP_GAUGE_MAX = 45;
+
+function tempGaugeAngle(value) {
+  const clamped = Math.max(TEMP_GAUGE_MIN, Math.min(TEMP_GAUGE_MAX, value));
+  const pct = (clamped - TEMP_GAUGE_MIN) / (TEMP_GAUGE_MAX - TEMP_GAUGE_MIN);
+  return (135 + pct * 270) * Math.PI / 180;
+}
 
 function updateTempGauge(avg) {
   const arc = document.getElementById('tempGaugeArc');
   const lbl = document.getElementById('gaugeTempVal');
   if (!arc || !lbl) return;
-  _lastAvg = avg;
-  const pct = avg !== null
-    ? Math.max(0, Math.min(1, (avg - TEMP_GAUGE_MIN) / (TEMP_GAUGE_MAX - TEMP_GAUGE_MIN)))
-    : 0;
+  const valid = Number.isFinite(avg);
+  _lastAvg = valid ? avg : null;
+  const pct = valid ? Math.max(0, Math.min(1, (avg - TEMP_GAUGE_MIN) / (TEMP_GAUGE_MAX - TEMP_GAUGE_MIN))) : 0;
   const dash = pct * TEMP_ARC;
-  setAttr(arc, 'stroke-dasharray', `${dash.toFixed(1)} ${(TEMP_CIRC - dash).toFixed(1)}`);
-  // .style e non setAttribute: così vince sulle classi del tema, che colorano
-  // solo la parte statica del disegno.
-  setStyleOnce(arc, 'stroke', tempGaugeColor(avg));
-  const lblTxt = avg !== null ? avg.toFixed(1) : '--.-';
+  setAttr(arc, 'stroke-dasharray', `${dash.toFixed(6)} ${(TEMP_CIRC-dash).toFixed(6)}`);
+  setStyleOnce(arc, 'stroke', dash > 0 ? tempGaugeColor(avg) : 'transparent');
+  const lblTxt = valid ? avg.toFixed(1) : '--.-';
   if (lbl.textContent !== lblTxt) lbl.textContent = lblTxt;
-  setStyleOnce(lbl, 'fill', avg !== null ? tempGaugeColor(avg) : cssVar('--text'));
+  setStyleOnce(lbl, 'fill', valid ? tempGaugeColor(avg) : cssVar('--text'));
 }
 
 // Δ rispetto al setpoint sul gauge della dashboard: riferito alla media dei
@@ -2540,7 +2593,7 @@ function updateTempGaugeSetpoint(sp) {
   // Riquadro numerico accanto ai sensori: legge lo stesso valore della tacca
   const tileVal = document.getElementById('setpointValue');
   const tile    = document.getElementById('setpointTile');
-  const spKnown = (sp !== null && sp !== undefined && isFinite(sp));
+  const spKnown = Number.isFinite(sp);
   if (tileVal) tileVal.textContent = spKnown ? sp.toFixed(1) : '---';
   if (tile) {
     tile.title = spKnown
@@ -2557,9 +2610,8 @@ function updateTempGaugeSetpoint(sp) {
   }
 
   const clamped = Math.max(TEMP_GAUGE_MIN, Math.min(TEMP_GAUGE_MAX, sp));
-  const pct = (clamped - TEMP_GAUGE_MIN) / (TEMP_GAUGE_MAX - TEMP_GAUGE_MIN);
-  const rad = (135 + pct * 270) * Math.PI / 180;
-  const cx = 90, cy = 90, rIn = 54, rOut = 71;
+  const rad = tempGaugeAngle(sp);
+  const cx = 90, cy = 90, rIn = 69, rOut = 76;
 
   tick.setAttribute('x1', (cx + rIn  * Math.cos(rad)).toFixed(2));
   tick.setAttribute('y1', (cy + rIn  * Math.sin(rad)).toFixed(2));
@@ -2582,19 +2634,17 @@ function updateHumGauge(hum) {
   const arc = document.getElementById('humGaugeArc');
   const lbl = document.getElementById('gaugeHumVal');
   if (!arc || !lbl) return;
-  const pct = hum !== null ? humFrac(hum) : 0;
+  const pct = Number.isFinite(hum) ? humFrac(hum) : 0;
   const dash = pct * HUM_ARC;
-  setAttr(arc, 'stroke-dasharray', `${dash.toFixed(1)} ${(HUM_CIRC - dash).toFixed(1)}`);
-  // Arco di lunghezza zero: il linecap tondo lo disegnerebbe come un pallino
-  // all'inizio della scala. Stringa vuota → torna al colore della classe, che
-  // segue il tema da sola (qui non serve il repaint al cambio tema).
+  setAttr(arc, 'stroke-dasharray', `${dash.toFixed(6)} ${(HUM_CIRC - dash).toFixed(6)}`);
+  // Nessun riempimento a zero o con misura assente. Stringa vuota
+  // ripristina il colore della classe CSS, che segue il tema.
   setStyleOnce(arc, 'stroke', dash > 0 ? '' : 'transparent');
-  const humTxt = hum !== null ? hum.toFixed(0) + '%' : '--%';
+  const humTxt = Number.isFinite(hum) ? hum.toFixed(0) + '%' : '--%';
   if (lbl.textContent !== humTxt) lbl.textContent = humTxt;
 }
 
-// Gauge ventole: stessa geometria e stesso trucco anti-pallino di quello
-// dell'umidità (arco trasparente a valore zero). Nessun setpoint/misura da
+// Gauge ventole: stessa geometria e bordi netti del gauge dell'umidità. Nessun setpoint/misura da
 // confrontare - è il comando diretto che va anche ad Arduino come FAN01 - quindi
 // niente tacca né Δ.
 const FAN_CIRC = HUM_CIRC, FAN_ARC = HUM_ARC;
@@ -2603,10 +2653,10 @@ function updateFanGauge(pct) {
   const arc = document.getElementById('fanGaugeArc');
   const lbl = document.getElementById('gaugeFanVal');
   if (!arc || !lbl) return;
-  const clamped = (pct !== null && isFinite(pct)) ? Math.max(0, Math.min(100, pct)) : null;
+  const clamped = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : null;
   const frac = clamped !== null ? clamped / 100 : 0;
   const dash = frac * FAN_ARC;
-  setAttr(arc, 'stroke-dasharray', `${dash.toFixed(1)} ${(FAN_CIRC - dash).toFixed(1)}`);
+  setAttr(arc, 'stroke-dasharray', `${dash.toFixed(6)} ${(FAN_CIRC - dash).toFixed(6)}`);
   setStyleOnce(arc, 'stroke', dash > 0 ? '' : 'transparent');
   const txt = clamped !== null ? clamped.toFixed(0) + '%' : '--%';
   if (lbl.textContent !== txt) lbl.textContent = txt;
@@ -2768,14 +2818,15 @@ function refreshActivePage() {
   flushPending();
   // I disegni (gauge, serbatoio, bussola) si ricostruiscono dall'ultimo dato:
   // per loro non basta riapplicare il singolo valore messo da parte.
-  if (_lastView)      applyView(_lastView);
+  if (_lastView)      applyView(_lastView, false);
   if (_lastMotorData) applyMotor(_lastMotorData);
 }
 
 // ── Apply functions ───────────────────────────────────────────────────────
-function applyView(d) {
+function applyView(d, fresh = true) {
+  if (!d) return;
   _lastView = d;
-  _lastDataTime = Date.now();
+  if (fresh) _lastDataTime = Date.now() - Math.max(0, d.telemetryAgeMs || 0);
 
   // Il server manda il setpoint attivo a ogni update: è la fonte autorevole.
   // Così il Δ resta corretto anche se si perde l'eco dello spinbox.
@@ -2816,6 +2867,8 @@ function applyView(d) {
   const dcPct = dcRaw !== null ? (dcRaw * 100).toFixed(1) + ' %' : '---';
   setText('pidDutyCycle',   dcPct);
   setText('pidDutyCycle_t', dcPct);
+  setText('pidAppliedDash', pct(d.pidDutyApplied));
+  setText('pidAppliedTemp', pct(d.pidDutyApplied));
   // Duty cycle bars
   const dcW = dcRaw !== null ? (dcRaw * 100).toFixed(1) : 0;
   ['dcFill', 'dcFill_t'].forEach(id => {
@@ -2887,6 +2940,8 @@ function applyView(d) {
   updateWaterTank(wkg);
   setText('waterWeight',   (fmt(wkg) ?? '---') + ' kg');
   setText('waterWeight_w', (fmt(wkg) ?? '---') + ' kg');
+  setText('waterAgeDash', waterAgeText(d));
+  setText('waterAgeDetail', waterAgeText(d));
 
   // Status pills
   setPill('heaterStatus',      d.heaterStatus,     'Heating',     'OFF');
@@ -2912,7 +2967,31 @@ function applyView(d) {
   // Update last-data time in system page
   setText('hv-uptime', new Date().toLocaleTimeString());
   setHealthItem('hd-arduino', 'hv-arduino', 'ok', 'Fresh');
+  setText('arduinoFreshness',' · Arduino: '+tr('Fresh'));
+  const flag = (id, active) => setHealthItem('hd-'+id, 'hv-'+id,
+    active ? 'err' : active === false ? 'ok' : 'warn',
+    active ? 'ACTIVE' : active === false ? 'Clear' : 'No data');
+  flag('temp-lock',d.tempInterlock); flag('fan-lock',d.fanInterlock);
+  flag('water-lock',d.waterInterlock); flag('fill-fault',d.valveFault);
+  flag('motor-fault',d.motorFault);
+  setText('hv-fw-applied',pct(d.pidDutyApplied));
+  setText('hv-fw-fan',pct(d.fanDutyApplied));
+  setText('hv-fw-water',waterAgeText(d));
+  setText('hv-fw-motor',d.motorActual === 1 ? 'CW' : d.motorActual === 2 ? 'CCW' : d.motorActual === 0 ? tr('Stopped') : '---');
+  setHealthItem('hd-mtr','hv-mtr',d.motorFault ? 'err' : 'ok', d.motorFault ? 'Fault' : d.motorActual === 1 ? 'CW' : d.motorActual === 2 ? 'CCW' : 'Stopped');
+  setText('hv-fw-limits', (d.motorLimitCW ? 'CW' : '—') + ' / ' + (d.motorLimitCCW ? 'CCW' : '—'));
+  const sc = d.serialCounters || {};
+  setText('hv-fw-crc', (sc.crc ?? '—') + ' / ' + (sc.board_crc ?? '—'));
+  setText('hv-fw-retry', (sc.retry ?? '—') + ' / ' + (sc.failed ?? '—'));
+  setText('hv-fw-ack', sc.bad_ack ?? '—');
+  setText('hv-fw-ram', Number.isFinite(d.boardRAM) ? d.boardRAM.toFixed(0)+' B' : '—');
+  setText('hv-fw-loop', Number.isFinite(d.maxLoopUs) ? (d.maxLoopUs/1000).toFixed(1)+' ms' : '—');
+  setText('hv-fw-up', Number.isFinite(d.boardUptime) ? (d.boardUptime/3600000).toFixed(2)+' h' : '—');
+  if (!socket.connected || (_lastDataTime !== null && Date.now()-_lastDataTime>5000)) markTelemetryStale();
 }
+function pct(v) { return Number.isFinite(v) ? (100*v).toFixed(1)+' %' : '—'; }
+function waterAgeText(d) { return d.waterValid && Number.isFinite(d.waterAge) ? Math.floor(d.waterAge)+' s' : tr('Fault / no data'); }
+
 
 function applyStatistics(d) {
   setText('minTemp_stat',  (fmt(d.minTemp)  ?? '---') + ' °C');
@@ -2963,7 +3042,7 @@ function applyMotor(d) {
   setText('rotationState_motor',  d.rotationState);
   updateMotorCompass(d.rotationState);
   updateMotorButtons(d.rotationState);
-  setHealthItem('hd-mtr', 'hv-mtr', 'ok', d.mainState || '---');
+  if (!_lastView || _lastView.motorActual === undefined) setHealthItem('hd-mtr', 'hv-mtr', 'ok', d.mainState || '---');
 }
 
 // Accende il bottone CW/CCW solo mentre il motore sta effettivamente ruotando
@@ -3069,14 +3148,20 @@ function applyRadio(name, checked) {
   }
 }
 
-// ── Staleness check: mark arduino data as stale if no update in 30 s ─────
+// Freshness is independent of the selected redraw interval.
+function markTelemetryStale() {
+  setHealthItem('hd-arduino','hv-arduino','err','No data');
+  setText('arduinoFreshness',' · Arduino: '+tr('No data'));
+  for (const id of ['heaterStatus','heaterStatus_t','humidifierStatus','humidifierStatus_w','evalveStatus','evalveStatus_w'])
+    setPill(id,null,'','');
+  for (const id of ['htr','hum','vlv','mtr','temp-lock','fan-lock','water-lock','fill-fault','motor-fault'])
+    setHealthItem('hd-'+id,'hv-'+id,'warn','No data');
+  for (const id of ['pidAppliedDash','pidAppliedTemp','hv-fw-applied','hv-fw-fan','hv-fw-water','hv-fw-motor','hv-fw-limits','waterAgeDash','waterAgeDetail'])
+    setText(id,'—');
+}
 setInterval(() => {
-  if (_lastDataTime === null) return;
-  const secs = Math.round((Date.now() - _lastDataTime) / 1000);
-  if (secs > 30) {
-    setHealthItem('hd-arduino', 'hv-arduino', 'warn', secs + ' s ago');
-  }
-}, 5000);
+  if (!socket.connected || _lastDataTime === null || Date.now()-_lastDataTime > 5000) markTelemetryStale();
+}, 1000);
 
 // ── Send helpers ──────────────────────────────────────────────────────────
 function sendButton(name)         { socket.emit('button_click',  { name }); }
